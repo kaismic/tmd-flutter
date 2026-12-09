@@ -1,15 +1,21 @@
-"""Reproduce the detector bundle from the saved Sydney V2 run."""
+"""Prepare Flutter model assets from completed Sydney V2 runs and ONNX files."""
 import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
+import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import onnx
 import onnxruntime as ort
 import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.utils.class_weight import compute_sample_weight
@@ -20,15 +26,24 @@ from skl2onnx.common.shape_calculator import calculate_linear_classifier_output_
 from onnxmltools.convert.xgboost.operator_converters.XGBoost import convert_xgboost
 
 APP = Path(__file__).resolve().parents[1]
-V2_RUN = "20261104T005620Z-3b08cd99"
-WINDOWS = (100, 120, 140)
-SEEDS = (42, 43, 44)
+RUNS_DIR = APP.parent / "sydney-tmd-v2/runs"
+RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
+# Duration uses microseconds, including on Flutter's JavaScript target.
+MAX_WINDOW_SECONDS = (2**53 - 1) // 1_000_000
 FEATURES = [f"{sensor}#{stat}" for sensor in ["accelerometer", "gyroscope", "magnetometer"]
             for stat in (["mean", "standard_deviation", "range", "minimum"]
                          if sensor != "magnetometer" else ["standard_deviation", "range", "minimum"])]
 LABELS = ["bus", "car", "train"]
+INPUT = {"name": "features", "dtype": "float32", "shape": [1, len(FEATURES)]}
+OUTPUTS = {"label": "label", "probabilities": "probabilities"}
 NUMERICAL = ["numpy", "pandas", "scikit-learn", "xgboost", "joblib", "scipy", "pyarrow"]
 RTOL, ATOL = 1e-5, 1e-6
+
+
+@dataclass(frozen=True)
+class ModelFile:
+    path: Path
+    window_seconds: int
 
 
 def read(path):
@@ -66,9 +81,10 @@ def session(model_bytes):
 def export_pipeline(pipeline):
     # Adapted from transport-mode-benchmark/tools/prepare.py. Explicitly include
     # fitted imputation and indicators: skl2onnx otherwise omits add_indicator.
-    update_registered_converter(XGBClassifier, "XGBoostXGBClassifier",
-        calculate_linear_classifier_output_shapes, convert_xgboost,
-        options={"nocl": [True, False], "zipmap": [True, False]})
+    if isinstance(pipeline[-1], XGBClassifier):
+        update_registered_converter(XGBClassifier, "XGBoostXGBClassifier",
+            calculate_linear_classifier_output_shapes, convert_xgboost,
+            options={"nocl": [True, False], "zipmap": [True, False]})
     imputer = pipeline[0]
     kept = np.flatnonzero(np.isfinite(imputer.statistics_)).astype(np.int64)
     indicators = imputer.indicator_.features_.astype(np.int64)
@@ -105,11 +121,15 @@ def export_pipeline(pipeline):
 
 def parity_inputs(frame):
     values = frame[FEATURES].to_numpy(dtype=np.float32)
-    missing = np.repeat(values[:1], len(FEATURES) + 1, axis=0)
+    return np.concatenate([values, missing_inputs(values[0])])
+
+
+def missing_inputs(vector):
+    missing = np.repeat(vector[None, :], len(FEATURES) + 1, axis=0)
     for index in range(len(FEATURES)):
         missing[index, index] = np.nan
     missing[-1] = np.nan
-    return np.concatenate([values, missing])
+    return missing
 
 
 def assert_predictions(actual_labels, actual_probs, expected_labels, expected_probs):
@@ -121,7 +141,8 @@ def assert_predictions(actual_labels, actual_probs, expected_labels, expected_pr
 def verify(pipeline, model_bytes, values):
     frame = pd.DataFrame(values, columns=FEATURES)
     labels, probabilities = pipeline.predict(frame), pipeline.predict_proba(frame)
-    actual_labels, actual_probs = session(model_bytes).run(None, {"features": values})
+    actual_labels, actual_probs = session(model_bytes).run(
+        list(OUTPUTS.values()), {INPUT["name"]: values})
     error = assert_predictions(actual_labels, actual_probs, labels, probabilities)
     return labels, probabilities, error
 
@@ -135,7 +156,7 @@ def rows(values, labels, probabilities):
 def small_fixture(source):
     # Exercise each class and every individual/all-missing feature case on device.
     selected = []
-    for label in range(3):
+    for label in range(len(LABELS)):
         match = next((r for r in source if r["label"] == label), None)
         if match is not None:
             selected.append(match)
@@ -143,49 +164,109 @@ def small_fixture(source):
     return selected
 
 
-def descriptor(window, seed):
-    model_id = f"sydney-v2-w{window}-s{seed}"
-    return {"id": model_id, "version": 2, "family": "xgboost", "source_run": V2_RUN,
-            "window_seconds": window, "seed": seed, "asset": f"models/{model_id}.onnx",
+def descriptor(model_id, name, window):
+    return {"id": model_id, "name": name, "window_seconds": window,
+            "asset": f"models/{model_id}.onnx",
             "fixture_asset": f"fixtures/{model_id}.json",
             "ordered_features": FEATURES, "labels": LABELS,
-            "input": {"name": "features", "dtype": "float32", "shape": [1, 11]},
-            "outputs": {"label": "label", "probabilities": "probabilities"}}
+            "input": INPUT, "outputs": OUTPUTS}
+
+
+def save_model(output, model, model_bytes, fixture):
+    asset, fixture_asset = output / model["asset"], output / model["fixture_asset"]
+    if asset.exists():
+        raise ValueError(f"Duplicate model ID: {model['id']}")
+    asset.write_bytes(model_bytes)
+    write(fixture_asset, {"rows": fixture})
+    model.update(sha256=sha(asset), fixture_sha256=sha(fixture_asset))
+    return model
+
+
+def make_pipeline(winner, seed, threads):
+    family = winner["params"]["family"]
+    params = {key: value for key, value in winner["params"].items() if key != "family"}
+    if family == "xgboost":
+        estimator = XGBClassifier(**params, objective="multi:softprob", eval_metric="mlogloss",
+            tree_method="hist", device="cpu", random_state=seed, n_jobs=threads)
+    elif family == "random_forest":
+        estimator = RandomForestClassifier(**params, random_state=seed, n_jobs=threads,
+                                           class_weight=None)
+    else:
+        raise ValueError(f"Unsupported winning model family: {family}")
+    return Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
+                     ("model", estimator)])
+
+
+def numerical_versions():
+    return {name: importlib.metadata.version(name) for name in NUMERICAL}
+
+
+def verify_environment(environment):
+    if platform.system() != "Linux" or platform.python_version() != environment["python"]:
+        raise ValueError(f"Reconstruct this run on Linux with Python {environment['python']}; use tools/Dockerfile")
+    versions = numerical_versions()
+    mismatches = [f"{name}={versions[name]} (run: {environment[name]})"
+                  for name in NUMERICAL if versions[name] != environment[name]]
+    if mismatches:
+        raise ValueError(f"Numerical versions differ: {', '.join(mismatches)}")
+
+
+def configured_numbers(config, key, minimum):
+    values = config[key]
+    if (not isinstance(values, list) or not values
+            or any(type(value) is not int or value < minimum for value in values)
+            or len(set(values)) != len(values)):
+        raise ValueError(f"Invalid run configuration: {key}")
+    return values
+
+
+def valid_window(value):
+    return type(value) is int and 1 <= value <= MAX_WINDOW_SECONDS
 
 
 def reconstruct_v2(run, output):
     identity, prepared = read(run / "identity.json"), read(run / "prepared.json")
-    if run.name != V2_RUN or digest(identity) != prepared["identity"]:
-        raise ValueError("Unexpected V2 run identity")
+    if digest(identity) != prepared["identity"]:
+        raise ValueError("Prepared run identity mismatch")
+    config = identity["configuration"]
+    if (config["feature_names"] != FEATURES or config["labels"] != dict(zip(LABELS, range(len(LABELS))))
+            or config["evaluation_strategy"] != "session_train_test_split"):
+        raise ValueError("Expected a Sydney V2 session-split run with the app's feature and label contract")
+    windows = configured_numbers(config, "windows_seconds", 1)
+    if not all(map(valid_window, windows)):
+        raise ValueError("Run window length exceeds Flutter's supported duration")
+    seeds = configured_numbers(config, "seeds", 0)
+    verify_environment(identity["environment"])
     # Only prepared inputs used by reconstruction are needed; raw snapshot files
     # are never read, since saved feature tables are the exact training inputs.
-    needed = ["experiment.json", "splits.json", "features-100.parquet", "features-120.parquet", "features-140.parquet"]
+    needed = ["experiment.json", "splits.json", *(f"features-{w}.parquet" for w in windows)]
     verify_files(run, {name: prepared["files"][name] for name in needed})
-    versions = {name: importlib.metadata.version(name) for name in NUMERICAL}
-    if versions != {name: identity["environment"][name] for name in NUMERICAL}:
-        raise ValueError(f"Install tools/requirements.txt; numerical versions differ: {versions}")
-    config = identity["configuration"]
-    if (config["feature_names"] != FEATURES or config["labels"] != dict(zip(LABELS, range(3)))
-            or config["windows_seconds"] != list(WINDOWS)
-            or config["seeds"] != list(SEEDS) or config["model_families"] != ["xgboost"]):
-        raise ValueError("Unexpected V2 model contract")
+    if read(run / "experiment.json") != config:
+        raise ValueError("Saved experiment does not match run identity")
+    prepared_sha = sha(run / "prepared.json")
     evaluated = read(run / "evaluated.json")
-    if evaluated["prepared"] != sha(run / "prepared.json"):
+    if evaluated["prepared"] != prepared_sha:
         raise ValueError("Evaluation does not match preparation")
-    frames = {w: pd.read_parquet(run / f"features-{w}.parquet") for w in WINDOWS}
     splits = read(run / "splits.json")["outer"]
-    if len(splits) != len(SEEDS):
-        raise ValueError("Expected one outer split per seed")
+    if (sorted(fold["seed"] for fold in splits) != sorted(seeds)
+            or any(fold["id"] != "session-split" for fold in splits)):
+        raise ValueError("Expected one session split per configured seed")
+    bundles = [f"outer/fold-{index:03d}-seed-{fold['seed']}" for index, fold in enumerate(splits)]
+    if sorted(evaluated["bundles"]) != sorted(bundles):
+        raise ValueError("Evaluated bundles do not match the configured splits")
+    frames = {w: pd.read_parquet(run / f"features-{w}.parquet") for w in windows}
     models = []
-    for index, fold in enumerate(splits):
+    for bundle, fold in zip(bundles, splits):
         seed = fold["seed"]
-        if seed not in SEEDS or fold["id"] != "session-split":
-            raise ValueError("Unexpected outer split")
-        directory = run / f"outer/fold-{index:03d}-seed-{seed}"
-        if directory.relative_to(run).as_posix() not in evaluated["bundles"]:
-            raise ValueError("Outer bundle not evaluated")
-        verify_files(directory, read(directory / "complete.json")["files"])
+        directory = run / bundle
+        if not directory.resolve().is_relative_to(run):
+            raise ValueError(f"Outer bundle is outside its run: {directory}")
+        files = read(directory / "complete.json")["files"]
+        verify_files(directory, {name: files[name] for name in ("selection.json", "predictions.parquet")})
         selection = read(directory / "selection.json")
+        if (selection["seed"] != seed or selection["fold"] != fold["id"]
+                or set(selection["winners"]) != {str(window) for window in windows}):
+            raise ValueError(f"Saved winners do not match {bundle}")
         saved = pd.read_parquet(directory / "predictions.parquet")
         if set(fold["train_sessions"]) & set(fold["test_sessions"]):
             raise ValueError("Train/test leakage")
@@ -193,18 +274,17 @@ def reconstruct_v2(run, output):
             train = frame[frame.session_id.isin(fold["train_sessions"])]
             test = frame[frame.session_id.isin(fold["test_sessions"])]
             winner = selection["winners"][str(window)]
-            params = {k: v for k, v in winner["params"].items() if k != "family"}
-            estimator = XGBClassifier(**params, objective="multi:softprob", eval_metric="mlogloss",
-                tree_method="hist", device="cpu", random_state=seed, n_jobs=identity["threads"])
-            pipeline = Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
-                                 ("model", estimator)])
+            family = winner["params"]["family"]
+            if family not in config["model_families"] or set(train.label) != set(range(len(LABELS))):
+                raise ValueError(f"Invalid winning family or training classes for {bundle}, {window}s")
+            pipeline = make_pipeline(winner, seed, identity["threads"])
             pipeline.fit(train[FEATURES], train.label,
                          model__sample_weight=compute_sample_weight("balanced", train.label))
             expected = saved[(saved["window"] == window) & (saved["result"] == str(window))]
             keys = ["session_id", "window_start_ms", "window_end_ms"]
             aligned = test.merge(expected[keys + ["prediction", "probability_0", "probability_1", "probability_2"]],
                                  on=keys, how="left", validate="one_to_one")
-            if len(aligned) != len(expected) or aligned.prediction.isna().any():
+            if aligned.empty or len(aligned) != len(expected) or aligned.prediction.isna().any():
                 raise ValueError("Held-out prediction alignment differs")
             heldout_error = assert_predictions(
                 pipeline.predict(aligned[FEATURES]), pipeline.predict_proba(aligned[FEATURES]),
@@ -212,54 +292,193 @@ def reconstruct_v2(run, output):
             model_bytes = export_pipeline(pipeline)
             values = parity_inputs(frame)
             labels, probabilities, error = verify(pipeline, model_bytes, values)
-            model = descriptor(window, seed)
-            (output / model["asset"]).write_bytes(model_bytes)
-            write(output / model["fixture_asset"], {"rows": small_fixture(rows(values, labels, probabilities))})
-            model.update(sha256=sha(output / model["asset"]),
-                fixture_sha256=sha(output / model["fixture_asset"]),
-                source_prepared_sha256=sha(run / "prepared.json"),
+            family_name = {"xgboost": "XGBoost", "random_forest": "Random forest"}[family]
+            model = descriptor(f"sydney-v2-{run.name}-w{window}-s{seed}",
+                               f"{family_name} · {window}s · seed {seed}", window)
+            model.update(version=2, family=family, seed=seed, source_run=run.name,
+                source_prepared_sha256=prepared_sha,
                 source_selection_sha256=sha(directory / "selection.json"),
                 training_sessions=fold["train_sessions"], training_windows=len(train), winner=winner,
+                verification="parity",
                 heldout_parity={"rows": len(aligned), "max_absolute_error": heldout_error},
                 parity={"rows": len(values), "max_absolute_error": error, "rtol": RTOL, "atol": ATOL})
-            models.append(model)
+            models.append(save_model(output, model, model_bytes, small_fixture(rows(values, labels, probabilities))))
             print(f"{model['id']}: held-out {len(aligned)} rows / error {heldout_error:.3g}; "
                   f"ONNX {len(values)} rows / error {error:.3g}", flush=True)
-    return models
+    models.sort(key=lambda model: (model["window_seconds"], model["seed"]))
+    return models, identity["environment"]
 
 
-def prepare(v2_run, output):
-    v2_run, output = Path(v2_run).resolve(), Path(output).resolve()
-    identity = read(v2_run / "identity.json")
-    if platform.system() != "Linux" or platform.python_version() != identity["environment"]["python"]:
-        raise ValueError("Reconstruct V2 in Linux with its recorded Python version; use tools/Dockerfile")
-    if output.is_relative_to(v2_run) or v2_run.is_relative_to(output):
-        raise ValueError("Output must be separate from the source run")
-    (output / "models").mkdir(parents=True, exist_ok=True)
-    (output / "fixtures").mkdir(exist_ok=True)
-    # A failure must never leave a completion manifest advertising partial models.
+def check_tensor(tensor, dtype, shape):
+    return (tensor.type == dtype and len(tensor.shape) == len(shape)
+            and (not isinstance(tensor.shape[0], int) or tensor.shape[0] == 1)
+            and tensor.shape[1:] == shape[1:])
+
+
+def import_onnx(source, output):
+    path, window = source.path, source.window_seconds
+    if path.suffix.lower() != ".onnx" or not valid_window(window):
+        raise ValueError("Expected a .onnx file and a supported window length in seconds")
+    model_bytes = path.read_bytes()
+    onnx.checker.check_model(model_bytes)
+    runtime = session(model_bytes)
+    inputs = runtime.get_inputs()
+    outputs = {tensor.name: tensor for tensor in runtime.get_outputs()}
+    if (len(inputs) != 1 or inputs[0].name != INPUT["name"]
+            or not check_tensor(inputs[0], "tensor(float)", INPUT["shape"])):
+        raise ValueError("Expected ONNX input features as float32 [batch, 11]")
+    if (set(outputs) != set(OUTPUTS.values())
+            or not check_tensor(outputs["label"], "tensor(int64)", [1])
+            or not check_tensor(outputs["probabilities"], "tensor(float)", [1, len(LABELS)])):
+        raise ValueError("Expected ONNX outputs label as int64 [batch] and probabilities as float32 [batch, 3]")
+    # Match the app's batch size. ONNX files may declare a fixed batch of one.
+    complete = np.array([[9.8, .4, 1.6, 8.9, .1, .05, .3, .01, 2., 10., 35.]],
+                        dtype=np.float32)
+    values = np.concatenate([complete, missing_inputs(complete[0])])
+    labels, probabilities = [], []
+    for index, vector in enumerate(values):
+        label, probs = runtime.run(list(OUTPUTS.values()), {INPUT["name"]: vector[None, :]})
+        if (label.shape != (1,) or not 0 <= label[0] < len(LABELS)
+                or probs.shape != (1, len(LABELS)) or not np.isfinite(probs).all()
+                or not ((0 <= probs) & (probs <= 1)).all()
+                or not np.isclose(probs.sum(), 1., rtol=RTOL, atol=ATOL)):
+            raise ValueError(f"Invalid ONNX prediction for smoke probe {index + 1}")
+        labels.append(label[0])
+        probabilities.append(probs[0])
+    stem = re.sub(r"[^a-z0-9]+", "-", path.stem.lower()).strip("-")[:48] or "model"
+    content_hash = hashlib.sha256(model_bytes).hexdigest()[:16]
+    model = descriptor(f"onnx-{stem}-w{window}-{content_hash}", f"{path.stem} · {window}s", window)
+    model.update(source_file=path.name, verification="smoke")
+    return save_model(output, model, model_bytes, rows(values, labels, probabilities))
+
+
+@contextmanager
+def bundle_lock(path):
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            # Windows permits locking a byte beyond the end of the file.
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def publish(staged, output):
+    for directory in ("models", "fixtures"):
+        target = output / directory
+        if target.is_symlink():
+            raise ValueError(f"Bundle directory cannot be a symlink: {target}")
+        target.mkdir(exist_ok=True)
+    # From this point an interrupted publication leaves no completion marker.
     (output / "manifest.json").unlink(missing_ok=True)
-    models = reconstruct_v2(v2_run, output)
-    models.sort(key=lambda m: (m["window_seconds"], m["seed"]))
-    expected = {f"sydney-v2-w{w}-s{s}" for w in WINDOWS for s in SEEDS}
-    if {m["id"] for m in models} != expected or len(models) != len(expected):
-        raise ValueError("Incomplete model catalogue")
-    # Flutter packages every file in these directories, including older exports.
-    for pattern in ("models/sydney-v1-*.onnx", "fixtures/sydney-v1-*.json"):
-        for path in output.glob(pattern):
-            path.unlink(missing_ok=True)
-    write(output / "manifest.json", {"schema_version": 1, "models": models,
-        "maximum_window_seconds": max(m["window_seconds"] for m in models),
-        "v2_source_environment": identity["environment"],
-        "export_environment": {"python": platform.python_version(),
-            **{n: importlib.metadata.version(n) for n in NUMERICAL +
-               ["onnx", "onnxruntime", "skl2onnx", "onnxmltools"]}}})
+    for directory, pattern in (("models", "*.onnx"), ("fixtures", "*.json")):
+        target = output / directory
+        staged_files = {path.name: path for path in (staged / directory).iterdir()}
+        for name, path in staged_files.items():
+            path.replace(target / name)
+        for path in target.glob(pattern):
+            if path.name not in staged_files and (path.is_file() or path.is_symlink()):
+                path.unlink()
+    (staged / "manifest.json").replace(output / "manifest.json")
+
+
+def prepare(sources, output):
+    output = Path(output).resolve()
+    if not sources:
+        raise ValueError("Supply at least one run ID, run directory, or ONNX file")
+    for source in sources:
+        path = source.path if isinstance(source, ModelFile) else source
+        if path.resolve().is_relative_to(output) or output.is_relative_to(path.resolve()):
+            raise ValueError(f"Bundle output must be separate from its source: {path}")
+
+    work = output / ".prepare"
+    if work.is_symlink():
+        raise ValueError(f"Preparation directory cannot be a symlink: {work}")
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bundle-", dir=work) as directory:
+        staged = Path(directory)
+        (staged / "models").mkdir()
+        (staged / "fixtures").mkdir()
+        models, environments = [], {}
+        for source in sources:
+            try:
+                if isinstance(source, ModelFile):
+                    models.append(import_onnx(source, staged))
+                else:
+                    run = source.resolve()
+                    if not RUN_ID.fullmatch(run.name):
+                        raise ValueError("Run directory must be named after its Sydney V2 run ID")
+                    if run.name in environments:
+                        raise ValueError(f"Duplicate run ID: {run.name}")
+                    reconstructed, environments[run.name] = reconstruct_v2(run, staged)
+                    models.extend(reconstructed)
+            except Exception as error:
+                location = source.path if isinstance(source, ModelFile) else source
+                raise ValueError(f"{location}: {error}") from error
+        write(staged / "manifest.json", {"schema_version": 2, "models": models,
+            "maximum_window_seconds": max(model["window_seconds"] for model in models),
+            "run_environments": environments,
+            "export_environment": {"python": platform.python_version(),
+                **numerical_versions(),
+                **{name: importlib.metadata.version(name) for name in
+                   ["onnx", "onnxruntime", "skl2onnx", "onnxmltools"]}}})
+        with bundle_lock(work / "publish.lock"):
+            publish(staged, output)
     print(f"Complete: {output / 'manifest.json'}", flush=True)
 
 
-if __name__ == "__main__":
+class AddSource(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        sources = getattr(namespace, self.dest, None) or []
+        sources.append((option_string, values))
+        setattr(namespace, self.dest, sources)
+
+
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--v2-run", type=Path, default=APP.parent / f"sydney-tmd-v2/runs/{V2_RUN}")
+    parser.add_argument("--run-id", action=AddSource, dest="sources", metavar="ID",
+                        help="completed Sydney V2 run under --runs-dir (repeatable)")
+    parser.add_argument("--v2-run", action=AddSource, dest="sources", metavar="PATH",
+                        help="path to a completed Sydney V2 run directory (repeatable)")
+    parser.add_argument("--model", action=AddSource, dest="sources", nargs=2,
+                        metavar=("PATH", "WINDOW_SECONDS"), help="compatible standalone ONNX file (repeatable)")
+    parser.add_argument("--runs-dir", type=Path, default=RUNS_DIR, help="directory containing saved runs")
     parser.add_argument("--output", type=Path, default=APP / "assets/sydney")
-    args = parser.parse_args()
-    prepare(args.v2_run, args.output)
+    args = parser.parse_args(argv)
+    if not args.sources:
+        parser.error("Supply at least one --run-id, --v2-run, or --model")
+    sources = []
+    runs_dir = args.runs_dir.resolve()
+    for option, value in args.sources:
+        if option == "--run-id":
+            if not RUN_ID.fullmatch(value):
+                parser.error(f"Invalid Sydney V2 run ID: {value}")
+            path = runs_dir / value
+            if path.resolve() != path:
+                parser.error(f"Run ID must resolve directly under --runs-dir: {value}")
+            sources.append(path)
+        elif option == "--v2-run":
+            sources.append(Path(value))
+        else:
+            try:
+                window = int(value[1])
+                if not valid_window(window):
+                    raise ValueError
+            except ValueError:
+                parser.error(f"--model WINDOW_SECONDS must be an integer from 1 to {MAX_WINDOW_SECONDS}")
+            sources.append(ModelFile(Path(value[0]), window))
+    return sources, args.output
+
+
+def main():
+    sources, output = parse_args()
+    try:
+        prepare(sources, output)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Model preparation failed: {error}") from error
+
+
+if __name__ == "__main__":
+    main()

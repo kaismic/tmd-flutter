@@ -6,7 +6,10 @@ import 'models/sensor_reading.dart';
 import 'sensor_buffer.dart';
 
 class SensorService {
-  final buffer = SensorBuffer();
+  SensorService({required Duration retention})
+    : buffer = SensorBuffer(retention: retention);
+
+  final SensorBuffer buffer;
   final _clock = Stopwatch();
   final _subscriptions = <StreamSubscription<dynamic>>[];
   final _lastAccepted = <SensorKind, Duration>{};

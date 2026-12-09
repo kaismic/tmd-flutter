@@ -6,8 +6,7 @@ import 'models/sensor_reading.dart';
 
 /// One shared time-bounded buffer, independent of the selected model.
 class SensorBuffer {
-  SensorBuffer({Duration? retention})
-    : retention = retention ?? ClassificationModel.maximumDuration;
+  SensorBuffer({required this.retention});
   final Duration retention;
   final _samples = {
     for (final kind in SensorKind.values) kind: ListQueue<SensorReading>(),

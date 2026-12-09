@@ -12,14 +12,18 @@ import 'vehicle_classifier.dart';
 /// mode. Both modes use the selected inference interval and trailing window.
 class DetectionOrchestrator {
   DetectionOrchestrator({
+    required this.catalogue,
     SensorService? sensorService,
     VehicleClassifier? classifier,
     this.activities,
     Future<bool> Function()? requestPermission,
-  }) : _sensors = sensorService ?? SensorService(),
+  }) : _sensors =
+           sensorService ?? SensorService(retention: catalogue.maximumDuration),
        _classifier = classifier ?? VehicleClassifier(),
-       _permission = requestPermission ?? _checkAndRequestPermission;
+       _permission = requestPermission ?? _checkAndRequestPermission,
+       _selected = catalogue.defaultModel;
 
+  final ModelCatalogue catalogue;
   final SensorService _sensors;
   final VehicleClassifier _classifier;
   final Stream<Activity>? activities;
@@ -31,7 +35,7 @@ class DetectionOrchestrator {
   StreamSubscription<Activity>? _activitySub;
   Timer? _timer;
   Future<void> _lifecycle = Future.value();
-  ClassificationModel _selected = ClassificationModel.defaultModel;
+  ClassificationModel _selected;
   ClassificationModel get selectedModel => _selected;
   InferenceMode _inferenceMode = InferenceMode.activityRecognitionFirst;
   InferenceMode get inferenceMode => _inferenceMode;

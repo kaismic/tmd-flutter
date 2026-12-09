@@ -33,6 +33,10 @@ class HistoryRow extends StatelessWidget {
                     inference.window.model.name,
                     style: theme.textTheme.labelSmall,
                   ),
+                  Text(
+                    inference.window.model.source,
+                    style: theme.textTheme.labelSmall,
+                  ),
                   if (!inference.window.isWarm)
                     Text(
                       'Warm-up incomplete · ${inference.window.recordedDuration.inSeconds}/${inference.window.model.windowSeconds}s',

@@ -37,6 +37,10 @@ class CurrentStateCard extends StatelessWidget {
                 inference.window.model.name,
                 style: theme.textTheme.labelMedium,
               ),
+              Text(
+                inference.window.model.source,
+                style: theme.textTheme.labelSmall,
+              ),
               if (!inference.window.isWarm) ...[
                 const SizedBox(height: 8),
                 WarmUpProgressIndicator(inference.window),

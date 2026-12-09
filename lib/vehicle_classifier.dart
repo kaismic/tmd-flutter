@@ -1,8 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show listEquals, setEquals;
-import 'package:flutter/services.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'models/classification_model.dart';
 import 'models/transport_state.dart';
@@ -14,36 +11,15 @@ class VehicleClassifier {
   }) : _sessionFactory = sessionFactory ?? _createSession;
   final Future<OrtSession> Function(ClassificationModel) _sessionFactory;
 
-  static Future<OrtSession> _createSession(ClassificationModel model) async {
-    // Preparation writes this marker only after all source/export parity passes.
-    // A partial bundle must fail visibly instead of loading leftover model files.
-    final manifest =
-        jsonDecode(await rootBundle.loadString('assets/sydney/manifest.json'))
-            as Map;
-    final models = manifest['models'] as List;
-    final expectedIds = ClassificationModel.values.map((m) => m.id).toSet();
-    if (models.length != expectedIds.length ||
-        !setEquals(models.map((m) => m['id'] as String).toSet(), expectedIds)) {
-      throw const FormatException('Incomplete Sydney model bundle');
-    }
-    final metadata = models.singleWhere((m) => m['id'] == model.id) as Map;
-    if (metadata['source_run'] != model.sourceRun ||
-        metadata['window_seconds'] != model.windowSeconds ||
-        metadata['seed'] != model.seed ||
-        'assets/sydney/${metadata['asset']}' != model.asset ||
-        !listEquals(metadata['ordered_features'] as List, model.featureNames) ||
-        !listEquals(metadata['labels'] as List, model.labels)) {
-      throw const FormatException('Sydney model contract mismatch');
-    }
-    return OnnxRuntime().createSessionFromAsset(
-      model.asset,
-      options: OrtSessionOptions(
-        intraOpNumThreads: 1,
-        interOpNumThreads: 1,
-        providers: [OrtProvider.CPU],
-      ),
-    );
-  }
+  static Future<OrtSession> _createSession(ClassificationModel model) =>
+      OnnxRuntime().createSessionFromAsset(
+        model.asset,
+        options: OrtSessionOptions(
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
+          providers: [OrtProvider.CPU],
+        ),
+      );
 
   OrtSession? _session;
   String? _loadedId;
@@ -85,11 +61,11 @@ class VehicleClassifier {
         1,
         features.length,
       ]);
-      outputs.addAll(await _session!.run({'features': input}));
-      final labels = await outputs['label']!.asList();
+      outputs.addAll(await _session!.run({modelInputName: input}));
+      final labels = await outputs[modelLabelOutput]!.asList();
       final index = (labels.first as num).toInt();
       final probabilities =
-          (await outputs['probabilities']!.asList()).first as List;
+          (await outputs[modelProbabilitiesOutput]!.asList()).first as List;
       if (index < 0 || index >= model.labels.length) {
         throw StateError('Invalid class index');
       }

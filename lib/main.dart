@@ -13,26 +13,61 @@ import 'widgets/history_row.dart';
 
 void main() => runApp(const TransportDetectorApp());
 
-class TransportDetectorApp extends StatelessWidget {
-  const TransportDetectorApp({super.key});
+class TransportDetectorApp extends StatefulWidget {
+  const TransportDetectorApp({super.key, this.loadCatalogue});
+  final Future<ModelCatalogue> Function()? loadCatalogue;
+
+  @override
+  State<TransportDetectorApp> createState() => _TransportDetectorAppState();
+}
+
+class _TransportDetectorAppState extends State<TransportDetectorApp> {
+  late final _catalogue = (widget.loadCatalogue ?? ModelCatalogue.load)();
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'Transport Mode Detector',
     debugShowCheckedModeBanner: false,
     theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
-    home: const DetectorPage(),
+    home: FutureBuilder<ModelCatalogue>(
+      future: _catalogue,
+      builder: (context, snapshot) {
+        final catalogue = snapshot.data;
+        if (catalogue != null) {
+          return DetectorPage(
+            createOrchestrator: () =>
+                DetectionOrchestrator(catalogue: catalogue),
+          );
+        }
+        return Scaffold(
+          appBar: AppBar(title: const Text('Transport Detector')),
+          body: Center(
+            child: snapshot.hasError
+                ? const Padding(
+                    padding: EdgeInsets.all(16),
+                    child: Text(
+                      'Model assets could not be loaded. Prepare the model '
+                      'bundle and rebuild the app.',
+                      textAlign: TextAlign.center,
+                    ),
+                  )
+                : const CircularProgressIndicator(),
+          ),
+        );
+      },
+    ),
   );
 }
 
 class DetectorPage extends StatefulWidget {
-  const DetectorPage({super.key, this.orchestrator});
-  final DetectionOrchestrator? orchestrator;
+  const DetectorPage({super.key, required this.createOrchestrator});
+  final DetectionOrchestrator Function() createOrchestrator;
   @override
   State<DetectorPage> createState() => _DetectorPageState();
 }
 
 class _DetectorPageState extends State<DetectorPage> {
-  late final _orchestrator = widget.orchestrator ?? DetectionOrchestrator();
+  late final _orchestrator = widget.createOrchestrator();
   StreamSubscription<TransportState>? _subscription;
   TransportState _state = TransportState.idle;
   final List<PredictionEntry> _history = [];
@@ -82,19 +117,17 @@ class _DetectorPageState extends State<DetectorPage> {
     final selected = await showDialog<ClassificationModel>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Select Sydney V2 Model'),
+        title: const Text('Select Model'),
         content: SizedBox(
           width: double.maxFinite,
           child: ListView(
             shrinkWrap: true,
             children: [
-              for (final model in ClassificationModel.values)
+              for (final model in _orchestrator.catalogue.models)
                 ListTile(
                   key: ValueKey(model.id),
-                  title: Text(
-                    'XGBoost · ${model.windowSeconds}s · seed ${model.seed}',
-                  ),
-                  subtitle: Text(model.sourceRun),
+                  title: Text(model.name),
+                  subtitle: Text(model.source),
                   selected: model.id == _orchestrator.selectedModel.id,
                   trailing: model.id == _orchestrator.selectedModel.id
                       ? const Icon(Icons.check)
@@ -244,9 +277,22 @@ class _DetectorPageState extends State<DetectorPage> {
               OutlinedButton.icon(
                 onPressed: _showModelPicker,
                 icon: const Icon(Icons.tune),
-                label: Text(
-                  'Selected: ${_orchestrator.selectedModel.name}',
-                  textAlign: TextAlign.center,
+                label: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Selected: ${_orchestrator.selectedModel.name}',
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      _orchestrator.selectedModel.source,
+                      style: theme.textTheme.labelSmall,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 8),

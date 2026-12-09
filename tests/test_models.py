@@ -1,10 +1,13 @@
 import sys
 from pathlib import Path
 import numpy as np
+import onnx
 import pandas as pd
 import pytest
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
+from sklearn.utils.class_weight import compute_sample_weight
 from xgboost import XGBClassifier
 
 APP = Path(__file__).resolve().parents[1]
@@ -47,26 +50,201 @@ def test_numpy_fixtures_are_current():
     assert prep.read(APP / "test/fixtures/features.json") == cases()
 
 
-def test_complete_bundle_and_native_fixtures():
-    output = APP / "assets/sydney"
-    manifest = prep.read(output / "manifest.json")
-    expected_ids = [f"sydney-v2-w{w}-s{s}" for w in (100, 120, 140) for s in (42, 43, 44)]
-    assert [model["id"] for model in manifest["models"]] == expected_ids
-    assert {model.stem for model in (output / "models").glob("*.onnx")} == set(expected_ids)
-    assert {fixture.stem for fixture in (output / "fixtures").glob("*.json")} == set(expected_ids)
-    assert manifest["maximum_window_seconds"] == 140
+def assert_bundle_fixtures(output, manifest):
+    expected_ids = {model["id"] for model in manifest["models"]}
+    assert {model.stem for model in (output / "models").glob("*.onnx")} == expected_ids
+    assert {fixture.stem for fixture in (output / "fixtures").glob("*.json")} == expected_ids
     for model in manifest["models"]:
         prep.verify_files(output, {model["asset"]: model["sha256"],
                                   model["fixture_asset"]: model["fixture_sha256"]})
         assert model["ordered_features"] == prep.FEATURES
         assert model["labels"] == prep.LABELS
-        assert model["version"] == 2
-        assert model["source_run"] == prep.V2_RUN
         fixture = prep.read(output / model["fixture_asset"])["rows"]
         assert any(all(v is None for v in row["input"]) for row in fixture)
-        values = np.array([[np.nan if v is None else v for v in r["input"]] for r in fixture], dtype=np.float32)
-        labels, probabilities = prep.session((output / model["asset"]).read_bytes()).run(None, {"features": values})
-        prep.assert_predictions(labels, probabilities, [r["label"] for r in fixture],
-                                np.array([r["probabilities"] for r in fixture]))
-        assert model["heldout_parity"]["rows"] > 0
-        assert model["training_sessions"]
+        runtime = prep.session((output / model["asset"]).read_bytes())
+        for row in fixture:
+            values = np.array([row["input"]], dtype=np.float32)
+            labels, probabilities = runtime.run(None, {"features": values})
+            prep.assert_predictions(labels, probabilities, [row["label"]], [row["probabilities"]])
+
+
+def make_run(directory, windows, seeds):
+    config = {
+        "windows_seconds": windows, "seeds": seeds, "feature_names": prep.FEATURES,
+        "labels": dict(zip(prep.LABELS, range(3))), "model_families": ["xgboost", "random_forest"],
+        "evaluation_strategy": "session_train_test_split",
+    }
+    identity = {"configuration": config, "threads": 1,
+                "environment": {"python": prep.platform.python_version(), **prep.numerical_versions()}}
+    prep.write(directory / "identity.json", identity)
+    prep.write(directory / "experiment.json", config)
+    outer, bundles = [], []
+    rng = np.random.default_rng(10)
+    labels = np.arange(72) % 3
+    values = rng.normal(size=(72, len(prep.FEATURES))).astype(np.float32) + labels[:, None]
+    values[::5, 1] = np.nan
+    frame = pd.DataFrame(values, columns=prep.FEATURES)
+    frame = frame.assign(session_id=np.repeat(["a", "b", "c", "d"], 18),
+                         window_start_ms=np.arange(72) * 2000, label=labels)
+    for window in windows:
+        frame.assign(window_end_ms=frame.window_start_ms + window * 1000).to_parquet(
+            directory / f"features-{window}.parquet")
+    for index, seed in enumerate(seeds):
+        train_sessions, test_sessions = ["a", "b", "c"], ["d"]
+        train = frame[frame.session_id.isin(train_sessions)]
+        test = frame[frame.session_id.isin(test_sessions)]
+        outer.append({"id": "session-split", "seed": seed, "train_sessions": train_sessions,
+                      "test_sessions": test_sessions})
+        bundle = f"outer/fold-{index:03d}-seed-{seed}"
+        bundles.append(bundle)
+        fold = directory / bundle
+        winners, predictions = {}, []
+        for window in windows:
+            params = {"n_estimators": 5, "max_depth": 2}
+            if window == min(windows):
+                family = "random_forest"
+                classifier = RandomForestClassifier(**params, n_jobs=1, random_state=seed)
+            else:
+                family = "xgboost"
+                classifier = XGBClassifier(**params, n_jobs=1, random_state=seed,
+                    objective="multi:softprob", eval_metric="mlogloss", tree_method="hist", device="cpu")
+            pipeline = Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
+                                 ("model", classifier)])
+            pipeline.fit(train[prep.FEATURES], train.label,
+                         model__sample_weight=compute_sample_weight("balanced", train.label))
+            winners[str(window)] = {"params": {"family": family, **params}}
+            probs = pipeline.predict_proba(test[prep.FEATURES])
+            predictions.append(test[["session_id", "window_start_ms"]].assign(
+                window_end_ms=test.window_start_ms + window * 1000, window=window, result=str(window),
+                prediction=pipeline.predict(test[prep.FEATURES]),
+                **{f"probability_{i}": probs[:, i] for i in range(3)}))
+        prep.write(fold / "selection.json", {"seed": seed, "fold": "session-split", "winners": winners})
+        pd.concat(predictions).to_parquet(fold / "predictions.parquet")
+        prep.write(fold / "complete.json", {"files": {
+            name: prep.sha(fold / name) for name in ("selection.json", "predictions.parquet")}})
+    prep.write(directory / "splits.json", {"outer": outer})
+    prep.write(directory / "prepared.json", {"identity": prep.digest(identity), "files": {
+        name: prep.sha(directory / name) for name in
+        ["experiment.json", "splits.json", *(f"features-{w}.parquet" for w in windows)]}})
+    prep.write(directory / "evaluated.json", {
+        "prepared": prep.sha(directory / "prepared.json"), "bundles": bundles})
+    return directory
+
+
+def make_onnx(path, input_name="features", width=11, nan_probabilities=False):
+    helper, tensor = onnx.helper, onnx.TensorProto
+    features = helper.make_tensor_value_info(input_name, tensor.FLOAT, [1, width])
+    label = helper.make_tensor_value_info("label", tensor.INT64, [1])
+    probabilities = helper.make_tensor_value_info("probabilities", tensor.FLOAT, [1, 3])
+    constants = [helper.make_tensor("label", tensor.INT64, [1], [1]),
+                 helper.make_tensor("scores", tensor.FLOAT, [1, 3], [.1, .8, .1])]
+    if nan_probabilities:
+        nodes = [
+            helper.make_node("Sub", [input_name, input_name], ["zeros"]),
+            helper.make_node("ReduceSum", ["zeros"], ["sum"]),
+            helper.make_node("Add", ["scores", "sum"], ["probabilities"]),
+        ]
+    else:
+        nodes = [helper.make_node("Identity", ["scores"], ["probabilities"])]
+    graph = helper.make_graph(nodes, "model", [features], [label, probabilities], constants)
+    model = helper.make_model(graph, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    path.write_bytes(model.SerializeToString())
+    return path
+
+
+def test_ordered_run_and_file_sources(tmp_path):
+    first, second = "20261201T000000Z-12345678", "20261202T000000Z-abcd1234"
+    sources, output = prep.parse_args([
+        "--run-id", first, "--model", "custom model.onnx", "30", "--v2-run", second,
+        "--model", "other.onnx", "75", "--runs-dir", str(tmp_path), "--output", "assets",
+    ])
+    assert sources == [tmp_path / first, prep.ModelFile(Path("custom model.onnx"), 30),
+                       Path(second), prep.ModelFile(Path("other.onnx"), 75)]
+    assert output == Path("assets")
+    for args in ([], ["--run-id", "../wrong"], ["--model", "x.onnx", "0"],
+                 ["--model", "x.onnx", str(prep.MAX_WINDOW_SECONDS + 1)]):
+        with pytest.raises(SystemExit):
+            prep.parse_args(args)
+
+
+def test_reconstruct_runs_and_publish_mixed_and_smaller_bundles(monkeypatch, tmp_path):
+    monkeypatch.setattr(prep.platform, "system", lambda: "Linux")
+    first = make_run(tmp_path / "20261201T000000Z-12345678", [90, 30], [13, 3])
+    second = make_run(tmp_path / "20261202T000000Z-abcd1234", [30], [3])
+    standalone = prep.ModelFile(make_onnx(tmp_path / "custom.onnx"), 180)
+    output = tmp_path / "assets"
+
+    prep.prepare([first], output)
+    manifest = prep.read(output / "manifest.json")
+    assert [(model["window_seconds"], model["seed"]) for model in manifest["models"]] == [
+        (30, 3), (30, 13), (90, 3), (90, 13)]
+    assert {model["family"] for model in manifest["models"]} == {"random_forest", "xgboost"}
+    assert all(model["heldout_parity"]["rows"] == 18 and model["training_sessions"]
+               for model in manifest["models"])
+    assert_bundle_fixtures(output, manifest)
+
+    prep.prepare([first, second], output)
+    manifest = prep.read(output / "manifest.json")
+    assert manifest["models"][0]["id"] != manifest["models"][-1]["id"]
+    assert [model["source_run"] for model in manifest["models"]] == [first.name] * 4 + [second.name]
+
+    prep.prepare([second, standalone, first], output)
+    manifest = prep.read(output / "manifest.json")
+    assert list(manifest["run_environments"]) == [second.name, first.name]
+    assert manifest["maximum_window_seconds"] == 180
+    assert manifest["models"][1]["verification"] == "smoke"
+    assert manifest["models"][1]["source_file"] == standalone.path.name
+    assert_bundle_fixtures(output, manifest)
+
+    before = {path: path.read_bytes() for path in output.rglob("*") if path.is_file()}
+    with pytest.raises(ValueError, match="Duplicate model ID"):
+        prep.prepare([standalone, standalone], output)
+    assert {path: path.read_bytes() for path in output.rglob("*") if path.is_file()} == before
+
+    prep.prepare([standalone], output)
+    manifest = prep.read(output / "manifest.json")
+    assert len(manifest["models"]) == 1
+    assert manifest["run_environments"] == {}
+    assert_bundle_fixtures(output, manifest)
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({"input_name": "data"}, "input features"),
+    ({"width": 10}, "input features"),
+    ({"nan_probabilities": True}, "smoke probe 2"),
+])
+def test_invalid_onnx_contract_or_predictions(tmp_path, options, message):
+    source = prep.ModelFile(make_onnx(tmp_path / "bad.onnx", **options), 20)
+    output = tmp_path / "assets"
+    with pytest.raises(ValueError, match=message):
+        prep.prepare([source], output)
+    assert not (output / "manifest.json").exists()
+
+
+def test_run_errors_include_source_and_reason(monkeypatch, tmp_path):
+    monkeypatch.setattr(prep.platform, "system", lambda: "Linux")
+    run = tmp_path / "20261201T000000Z-12345678"
+    output = tmp_path / "assets"
+    with pytest.raises(ValueError, match=f"{run.name}.*identity.json"):
+        prep.prepare([run], output)
+
+    make_run(run, [30], [3])
+    (run / "evaluated.json").unlink()
+    with pytest.raises(ValueError, match=f"{run.name}.*evaluated.json"):
+        prep.prepare([run], output)
+
+    identity = prep.read(run / "identity.json")
+    prepared = prep.read(run / "prepared.json")
+    identity["environment"]["numpy"] = "0.0"
+    prepared["identity"] = prep.digest(identity)
+    prep.write(run / "identity.json", identity)
+    prep.write(run / "prepared.json", prepared)
+    with pytest.raises(ValueError, match=f"{run.name}.*Numerical versions differ"):
+        prep.prepare([run], output)
+
+    identity["configuration"]["labels"] = {"bus": 2, "car": 1, "train": 0}
+    prepared["identity"] = prep.digest(identity)
+    prep.write(run / "identity.json", identity)
+    prep.write(run / "prepared.json", prepared)
+    with pytest.raises(ValueError, match=f"{run.name}.*feature and label contract"):
+        prep.prepare([run], output)

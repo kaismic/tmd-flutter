@@ -7,80 +7,99 @@ before and during detection.
 
 ## Models
 
-The picker contains nine Sydney V2 XGBoost models, one for each combination of
-window length (100/120/140 seconds) and seed (42/43/44). The default is
-**Sydney V2 · 100s · seed 42**. Selection lasts for the current app session.
-Selecting a model during detection preserves the recordings already collected.
-
-The models are reconstructed from `sydney-tmd-v2/runs/20261104T005620Z-3b08cd99`.
-Each window/seed uses its own saved winning parameters and original
-training-session split, including median imputation, missing indicators and
-balanced training class weights. Held-out sessions do not enter training.
-No tuning is repeated.
+The picker shows the models bundled at build time and their source run IDs or
+filenames. It starts with the first source supplied during preparation. Within a
+run, models are ordered by window length and then seed. Selection lasts for the
+current app session, and switching during detection preserves collected readings.
 
 The models use 11 float32 magnitude features, ordered as accelerometer and
 gyroscope mean/population standard deviation/range/minimum, then magnetometer
-population standard deviation/range/minimum. Original sensor units are preserved.
+population standard deviation/range/minimum. The accelerometer uses m/s²,
+the gyroscope uses rad/s, and the magnetometer uses µT.
 GPS collection and its dependency/permission declarations have been removed.
 
 ## Prepare the model assets
 
-ONNX models, the bundle manifest and native parity fixtures are generated and
-ignored by Git. **Prepare the complete bundle before building or testing.**
-The saved Sydney V2 run is the only source input and is mounted read-only.
+Prepare the bundle before building the app or running the Android model
+integration test. The generated manifest, models and fixtures are ignored by
+Git. Each successful preparation replaces the previous bundle and removes stale
+generated models and fixtures. Regenerate bundles from earlier versions.
 
-Use Docker to reproduce V2's original **Linux/Python 3.12.16** environment.
-A Windows reconstruction with the same numerical package versions did not
-reproduce every saved held-out prediction. The exporter checks environment and
-source checksums, refits the nine pipelines, checks all saved held-out
-predictions, and checks ONNX/Python parity including individual/all-missing
-features. Labels must match exactly and probabilities must agree within
-`rtol=1e-5, atol=1e-6`. It writes `manifest.json` last, only after all nine
-models pass. If you have an older bundle, rerun preparation before building.
-A successful export removes previously generated Sydney V1 models and fixtures.
+### Reconstruct models from Sydney V2 runs
 
-Run the following in PowerShell from the `tmd-flutter` directory. The example
-assumes `sydney-tmd-v2` is a sibling checkout. Set `$v2Run` to the saved run
-directory if it is elsewhere. You need the saved run's metadata, feature tables
-and evaluation outputs. Obtain those artifacts separately if you only have the
-source checkout. Keep the run directory named `20261104T005620Z-3b08cd99`.
+Supply one or more completed `session_train_test_split` runs using the feature
+and label contract above. Preparation exports each saved window and seed winner
+from XGBoost or random forest. It refits with the saved training sessions,
+median imputation, missing indicators and balanced class weights. The exporter
+checks source hashes, saved held-out predictions, and ONNX/Python parity
+including individual and all-missing features. Labels must match exactly and
+probabilities must agree within `rtol=1e-5, atol=1e-6`. You need the saved run
+metadata, feature tables and evaluation artifacts. The checked-out training
+source and raw recordings alone do not contain these artifacts.
+
+Run this example in PowerShell from `tmd-flutter`. Use your run ID and adjust
+the runs directory when the artifacts are stored elsewhere.
 
 ```powershell
 $appDirectory = (Get-Location).Path
 $reposDirectory = Split-Path -Parent $appDirectory
-$v2RunId = '20261104T005620Z-3b08cd99'
-$v2Run = Join-Path $reposDirectory "sydney-tmd-v2/runs/$v2RunId"
+$runsDirectory = Join-Path $reposDirectory 'sydney-tmd-v2/runs'
+$runId = '20261104T005620Z-3b08cd99'
 $bundleOutput = Join-Path $appDirectory 'assets/sydney'
-
-if (-not (Test-Path -LiteralPath (Join-Path $v2Run 'identity.json') -PathType Leaf)) {
-    throw "V2 run identity missing from '$v2Run'. Set `$v2Run to the saved run directory."
-}
-if ((Split-Path -Leaf $v2Run) -cne $v2RunId) {
-    throw "Expected the V2 run directory to be named '$v2RunId'."
-}
 
 docker build -f tools/Dockerfile -t tmd-detector-export .
 if ($LASTEXITCODE -ne 0) { throw 'Exporter image build failed.' }
 New-Item -ItemType Directory -Force -Path $bundleOutput | Out-Null
 docker run --rm `
-    --mount "type=bind,source=$v2Run,target=/inputs/$v2RunId,readonly" `
+    --mount "type=bind,source=$runsDirectory,target=/runs,readonly" `
     --mount "type=bind,source=$bundleOutput,target=/output" `
-    tmd-detector-export --v2-run "/inputs/$v2RunId" --output /output
+    tmd-detector-export --runs-dir /runs --run-id $runId --output /output
 if ($LASTEXITCODE -ne 0) { throw 'Model export failed.' }
 flutter pub get
 flutter run
 ```
 
-An existing original training image can be reused with
-`--build-arg BASE_IMAGE=sydney-tmd-v2-study:latest` in the build command. Otherwise
-the Dockerfile uses the pinned Python base and installs
-`tools/requirements.txt`. Rebuild `tmd-detector-export` if you previously built
-it from an older checkout. The image includes the exporter script.
+Pass another `--run-id ID` for each additional run in the same directory.
+`--v2-run PATH` also accepts a direct path to a directory named after its run
+ID. The default Docker image uses Linux, Python 3.12.16, and the numerical
+dependencies recorded by the example run. For another environment, copy
+`tools/requirements.txt` to
+`tools/requirements.local.txt`, set the numerical pins from
+`identity.json`'s `environment`, and build with
+`--build-arg BASE_IMAGE=python:<recorded-version>-slim` and
+`--build-arg REQUIREMENTS_FILE=tools/requirements.local.txt`.
+Each run in a reconstruction command must match that image. You can export runs
+in their matching environments and import their ONNX files into one bundle.
 
-The manifest records model/fixture hashes, source run and selection hashes,
-training-session identities, winners, parity counts/errors and the actual
-export environment. The native fixtures contain representative feature vectors
-and missing-feature cases, with no raw recordings or participant names.
+### Bundle a standalone ONNX file
+
+Supply the model and its training window length in seconds. A compatible ONNX
+graph includes any required preprocessing and accepts `features` as a
+`float32` tensor of shape `[1, 11]` using the feature order and units above.
+It must output `label` as an `int64` tensor of shape `[1]` and
+`probabilities` as a `float32` tensor of shape `[1, 3]` in bus, car, train
+order. A dynamic batch axis that accepts one row also works. Supply the window,
+feature semantics and class order based on how the model was trained. Preparation
+checks the graph and runs complete and missing-feature smoke probes using the
+same ONNX Runtime version as the app's native plugin.
+
+With the exporter image and output directory from above, set
+`$modelsDirectory` to the directory containing your ONNX file.
+
+```powershell
+$modelsDirectory = (Resolve-Path 'D:\path\to\models').Path
+docker run --rm `
+    --mount "type=bind,source=$modelsDirectory,target=/model-inputs,readonly" `
+    --mount "type=bind,source=$bundleOutput,target=/output" `
+    tmd-detector-export --model /model-inputs/detector.onnx 60 --output /output
+if ($LASTEXITCODE -ne 0) { throw 'Model export failed.' }
+```
+
+Repeat `--model PATH WINDOW_SECONDS` to bundle additional files. For a mixed
+bundle, mount both input directories and put the model and run flags in the
+order you want the sources to appear. The manifest records hashes and provenance
+for each entry, including held-out parity evidence for reconstructed runs and
+smoke-test fixtures for standalone models.
 
 ## Detection and warm-up
 
@@ -112,8 +131,8 @@ buffering and error handling described below. Collection requests about
 60 Hz accelerometer, 5 Hz gyroscope and 5 Hz magnetometer; actual delivery
 depends on the device. A rate cap with delivery-jitter allowance bounds memory.
 
-The app retains the last **140 seconds**, calculated from the longest model
-duration in the catalogue. Each scheduled prediction extracts the selected
+The app retains readings for the longest model duration in the catalogue.
+Each scheduled prediction extracts the selected
 model's trailing window from this shared buffer. Timestamps use a monotonic clock.
 Readings expire even if a sensor stops delivering data.
 
@@ -156,12 +175,13 @@ Android release builds must keep the `ai.onnxruntime` Java classes and members
 from R8 shrinking/renaming. ONNX Runtime resolves these by name through JNI;
 the app's `android/app/proguard-rules.pro` contains the required keep rule.
 
-The integration test loads every model through the app's native ONNX wrapper
-and checks representative predictions, including missing features. It requires
+The integration test loads every bundled model through the app's native ONNX
+wrapper and checks its generated fixtures, including missing features. It requires
 a connected Android device/emulator; desktop unit tests do not exercise native
 sensor acquisition or activity recognition.
 
-For Python conversion/bundle checks and NumPy reference-fixture generation:
+Python conversion and bundle tests use synthetic runs and standalone models.
+For these checks and NumPy reference-fixture generation:
 
 ```powershell
 python -m venv .venv

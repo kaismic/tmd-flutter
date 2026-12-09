@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tmd_prototype/main.dart';
-import 'package:tmd_prototype/models/classification_model.dart';
 import 'package:tmd_prototype/models/inference_mode.dart';
 import 'package:tmd_prototype/models/prediction_entry.dart';
 import 'package:tmd_prototype/models/transport_state.dart';
@@ -10,11 +9,12 @@ import 'package:tmd_prototype/widgets/current_state_card.dart';
 import 'package:tmd_prototype/widgets/history_row.dart';
 
 import 'fakes.dart';
+import 'model_fixtures.dart';
 
 TransportState prediction({int seconds = 1}) {
-  final buffer = SensorBuffer();
+  final buffer = SensorBuffer(retention: testCatalogue.maximumDuration);
   final window = buffer.snapshot(
-    ClassificationModel.defaultModel,
+    testCatalogue.defaultModel,
     Duration(seconds: seconds),
   );
   return TransportState.vehicle(
@@ -38,7 +38,9 @@ void main() {
             throw StateError('Must not request activity permission'),
       );
       await tester.pumpWidget(
-        MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
+        MaterialApp(
+          home: DetectorPage(createOrchestrator: () => h.orchestrator),
+        ),
       );
       expect(
         find.text('Inference: Activity recognition first'),
@@ -82,7 +84,7 @@ void main() {
     var now = Duration.zero;
     final h = Harness(() => now, inferenceMode: InferenceMode.alwaysOnnx);
     await tester.pumpWidget(
-      MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
+      MaterialApp(home: DetectorPage(createOrchestrator: () => h.orchestrator)),
     );
     await tester.tap(find.text('Inference interval: 5 s'));
     await tester.pumpAndSettle();
@@ -119,7 +121,8 @@ void main() {
       );
       expect(find.text('Train'), findsOneWidget);
       expect(find.text('85%'), findsOneWidget);
-      expect(find.text(ClassificationModel.defaultModel.name), findsOneWidget);
+      expect(find.text(testCatalogue.defaultModel.name), findsOneWidget);
+      expect(find.text(testCatalogue.defaultModel.source), findsOneWidget);
       expect(find.text('Warm-up incomplete · 1/100s'), findsOneWidget);
       expect(find.textContaining('magnetometer: no readings'), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -137,36 +140,40 @@ void main() {
     expect(find.text('Train'), findsOneWidget);
     expect(find.text('85%'), findsOneWidget);
     expect(find.text('Warm-up incomplete · 1/100s'), findsOneWidget);
-    expect(find.text(ClassificationModel.defaultModel.name), findsOneWidget);
+    expect(find.text(testCatalogue.defaultModel.name), findsOneWidget);
+    expect(find.text(testCatalogue.defaultModel.source), findsOneWidget);
   });
 
-  testWidgets('Sydney V2 picker reaches the last model and updates selection', (
-    tester,
-  ) async {
-    final h = Harness(() => Duration.zero);
-    await tester.pumpWidget(
-      MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
-    );
-    await tester.tap(find.textContaining('Selected:'));
-    await tester.pumpAndSettle();
-    expect(find.text('Select Sydney V2 Model'), findsOneWidget);
-    final last = find.byKey(ValueKey(ClassificationModel.values.last.id));
-    await tester.scrollUntilVisible(
-      last,
-      300,
-      scrollable: find.byType(Scrollable).last,
-    );
-    await tester.tap(last);
-    await tester.pumpAndSettle();
-    expect(h.orchestrator.selectedModel.id, ClassificationModel.values.last.id);
-    expect(
-      find.text('Selected: ${ClassificationModel.values.last.name}'),
-      findsOneWidget,
-    );
-    await tester.pumpWidget(const SizedBox());
-    await tester.pump();
-    await h.activities.close();
-  });
+  testWidgets(
+    'Mixed model picker reaches the last model and updates selection',
+    (tester) async {
+      final h = Harness(() => Duration.zero);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DetectorPage(createOrchestrator: () => h.orchestrator),
+        ),
+      );
+      await tester.tap(find.textContaining('Selected:'));
+      await tester.pumpAndSettle();
+      expect(find.text('Select Model'), findsOneWidget);
+      final last = find.byKey(ValueKey(testCatalogue.models.last.id));
+      await tester.scrollUntilVisible(
+        last,
+        300,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.tap(last);
+      await tester.pumpAndSettle();
+      expect(h.orchestrator.selectedModel.id, testCatalogue.models.last.id);
+      expect(
+        find.text('Selected: ${testCatalogue.models.last.name}'),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      await h.activities.close();
+    },
+  );
 
   testWidgets(
     'early predictions enter history and remain limited to ten entries',
@@ -174,7 +181,9 @@ void main() {
       var now = Duration.zero;
       final h = Harness(() => now);
       await tester.pumpWidget(
-        MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
+        MaterialApp(
+          home: DetectorPage(createOrchestrator: () => h.orchestrator),
+        ),
       );
       await tester.tap(find.text('Start Detection'));
       await tester.pump();
@@ -208,7 +217,9 @@ void main() {
         inferenceMode: mode,
       );
       await tester.pumpWidget(
-        MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
+        MaterialApp(
+          home: DetectorPage(createOrchestrator: () => h.orchestrator),
+        ),
       );
       await tester.tap(find.text('Start Detection'));
       await tester.pump();

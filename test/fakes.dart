@@ -9,8 +9,10 @@ import 'package:tmd_prototype/models/transport_state.dart';
 import 'package:tmd_prototype/sensor_service.dart';
 import 'package:tmd_prototype/vehicle_classifier.dart';
 
+import 'model_fixtures.dart';
+
 class FakeSensors extends SensorService {
-  FakeSensors(this.now);
+  FakeSensors(this.now, {required super.retention});
   final Duration Function() now;
   Duration origin = Duration.zero;
   int starts = 0, stops = 0;
@@ -94,8 +96,13 @@ class Harness {
     Duration Function() now, {
     Future<bool> Function()? permission,
     InferenceMode inferenceMode = InferenceMode.activityRecognitionFirst,
-  }) : sensors = FakeSensors(now) {
+    ModelCatalogue? catalogue,
+  }) : sensors = FakeSensors(
+         now,
+         retention: (catalogue ?? testCatalogue).maximumDuration,
+       ) {
     orchestrator = DetectionOrchestrator(
+      catalogue: catalogue ?? testCatalogue,
       sensorService: sensors,
       classifier: classifier,
       activities: activities.stream,

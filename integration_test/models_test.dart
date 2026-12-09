@@ -8,17 +8,14 @@ import 'package:tmd_prototype/vehicle_classifier.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   testWidgets(
-    'native ONNX parity for all nine Sydney V2 models, including missing features',
+    'every bundled model matches its native fixture, including missing features',
     (tester) async {
       final classifier = VehicleClassifier();
       try {
-        for (final model in ClassificationModel.values) {
+        final catalogue = await ModelCatalogue.load();
+        for (final model in catalogue.models) {
           final fixture =
-              jsonDecode(
-                    await rootBundle.loadString(
-                      'assets/sydney/fixtures/${model.id}.json',
-                    ),
-                  )
+              jsonDecode(await rootBundle.loadString(model.fixtureAsset))
                   as Map;
           await classifier.load(model);
           for (final row in fixture['rows'] as List) {

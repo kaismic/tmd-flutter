@@ -3,11 +3,11 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_activity_recognition/flutter_activity_recognition.dart';
-import 'package:tmd_prototype/models/classification_model.dart';
 import 'package:tmd_prototype/models/inference_mode.dart';
 import 'package:tmd_prototype/models/transport_state.dart';
 
 import 'fakes.dart';
+import 'model_fixtures.dart';
 
 void main() {
   test(
@@ -94,13 +94,13 @@ void main() {
       clock.flushMicrotasks();
       h.sensors.sample();
       clock.elapse(const Duration(seconds: 5));
-      h.orchestrator.setSelectedModel(ClassificationModel.values.last);
+      h.orchestrator.setSelectedModel(testCatalogue.models.last);
       clock.flushMicrotasks();
       clock.elapse(const Duration(seconds: 5));
       expect(h.sensors.starts, 1);
       expect(
         h.states.last.vehicleInference!.window.model.id,
-        ClassificationModel.values.last.id,
+        testCatalogue.models.last.id,
       );
       expect(
         h.states.last.vehicleInference!.window.recordedDuration.inSeconds,
@@ -307,8 +307,8 @@ void main() {
         final prediction = Completer<(VehicleMode, double)>();
         h.classifier.predictionGate = prediction;
         clock.elapse(const Duration(seconds: 5));
-        final model = ClassificationModel.values.last;
-        h.orchestrator.setSelectedModel(ClassificationModel.values[3]);
+        final model = testCatalogue.models.last;
+        h.orchestrator.setSelectedModel(testCatalogue.models[3]);
         h.orchestrator.setSelectedModel(model);
         clock.flushMicrotasks();
         prediction.complete((VehicleMode.bus, .9));
@@ -330,13 +330,13 @@ void main() {
   test('load failure is visible and selecting the same model retries', () {
     scenario((clock, h) {
       h.classifier.failLoad = true;
-      h.orchestrator.setSelectedModel(ClassificationModel.values.last);
+      h.orchestrator.setSelectedModel(testCatalogue.models.last);
       clock.flushMicrotasks();
       clock.elapse(const Duration(seconds: 10));
       expect(h.states.last.message, contains('could not be loaded'));
       expect(h.classifier.predictions, isEmpty);
       h.classifier.failLoad = false;
-      h.orchestrator.setSelectedModel(ClassificationModel.values.last);
+      h.orchestrator.setSelectedModel(testCatalogue.models.last);
       clock.flushMicrotasks();
       clock.elapse(const Duration(seconds: 5));
       expect(h.states.last.hasPrediction, isTrue);
@@ -347,7 +347,7 @@ void main() {
     scenario((clock, h) {
       final loading = Completer<void>();
       h.classifier.loadGate = loading;
-      h.orchestrator.setSelectedModel(ClassificationModel.values.last);
+      h.orchestrator.setSelectedModel(testCatalogue.models.last);
       clock.flushMicrotasks();
       clock.elapse(const Duration(seconds: 15));
       expect(h.classifier.predictions, isEmpty);
@@ -437,7 +437,7 @@ void main() {
           permission: () => permission.future,
         );
         unawaited(h.orchestrator.start());
-        h.orchestrator.setSelectedModel(ClassificationModel.values.last);
+        h.orchestrator.setSelectedModel(testCatalogue.models.last);
         permission.complete(true);
         clock.flushMicrotasks();
         h.vehicle();

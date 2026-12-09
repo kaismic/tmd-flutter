@@ -2,9 +2,10 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tmd_prototype/models/classification_model.dart';
 import 'package:tmd_prototype/models/transport_state.dart';
 import 'package:tmd_prototype/vehicle_classifier.dart';
+
+import 'model_fixtures.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -83,8 +84,8 @@ void main() {
   test(
     'native queue waits for prediction and tensor release before changing or closing sessions',
     () async {
-      final first = ClassificationModel.values.first,
-          last = ClassificationModel.values.last;
+      final first = testCatalogue.models.first,
+          last = testCatalogue.models.last;
       gate = Completer<void>();
       entered = Completer<void>();
       final prediction = classifier.predict(first, List.filled(11, 1));
@@ -118,17 +119,14 @@ void main() {
     () async {
       failDecode = true;
       await expectLater(
-        classifier.predict(
-          ClassificationModel.defaultModel,
-          List.filled(11, 1),
-        ),
+        classifier.predict(testCatalogue.defaultModel, List.filled(11, 1)),
         throwsA(isA<PlatformException>()),
       );
       expect(actions.where((a) => a.startsWith('release:')).length, 3);
       failDecode = false;
       expect(
         await classifier.predict(
-          ClassificationModel.defaultModel,
+          testCatalogue.defaultModel,
           List.filled(11, 1),
         ),
         (VehicleMode.car, .8),
@@ -152,12 +150,12 @@ void main() {
         },
       );
       await expectLater(
-        classifier.load(ClassificationModel.defaultModel),
+        classifier.load(testCatalogue.defaultModel),
         throwsStateError,
       );
       expect(
         await classifier.predict(
-          ClassificationModel.defaultModel,
+          testCatalogue.defaultModel,
           List.filled(11, 1),
         ),
         (VehicleMode.car, .8),

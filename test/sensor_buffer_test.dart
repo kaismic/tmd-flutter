@@ -2,9 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tmd_prototype/feature_extractor.dart';
-import 'package:tmd_prototype/models/classification_model.dart';
 import 'package:tmd_prototype/models/sensor_reading.dart';
 import 'package:tmd_prototype/sensor_buffer.dart';
+
+import 'model_fixtures.dart';
 
 void fill(SensorBuffer buffer, int startMs, int endMs) {
   for (var ms = startMs; ms < endMs; ms += 20) {
@@ -16,21 +17,6 @@ void fill(SensorBuffer buffer, int startMs, int endMs) {
 }
 
 void main() {
-  test('exact catalogue, default, source identities and maximum duration', () {
-    final models = ClassificationModel.values;
-    expect(models.map((m) => m.id), [
-      for (final window in [100, 120, 140])
-        for (final seed in [42, 43, 44]) 'sydney-v2-w$window-s$seed',
-    ]);
-    expect(ClassificationModel.defaultModel.id, 'sydney-v2-w100-s42');
-    expect(ClassificationModel.maximumDuration.inSeconds, 140);
-    for (final model in models) {
-      expect(model.sourceRun, '20261104T005620Z-3b08cd99');
-      expect(model.labels, ['bus', 'car', 'train']);
-      expect(model.featureNames.length, 11);
-    }
-  });
-
   final cases =
       jsonDecode(File('test/fixtures/features.json').readAsStringSync())
           as List;
@@ -65,10 +51,10 @@ void main() {
   test(
     'early inference has real features without padding and remains cold',
     () {
-      final buffer = SensorBuffer();
+      final buffer = SensorBuffer(retention: testCatalogue.maximumDuration);
       fill(buffer, 0, 1000);
       final window = buffer.snapshot(
-        ClassificationModel.defaultModel,
+        testCatalogue.defaultModel,
         const Duration(seconds: 1),
       );
       expect(window.hasData, isTrue);
@@ -82,15 +68,15 @@ void main() {
   test(
     'switches slice selected duration and preserve maximum shared window',
     () {
-      final buffer = SensorBuffer();
+      final buffer = SensorBuffer(retention: testCatalogue.maximumDuration);
       for (var ms = 0; ms < 200000; ms += 1000) {
         buffer.add(
           SensorKind.accelerometer,
           SensorReading(Duration(milliseconds: ms), ms / 1000, 0, 0),
         );
       }
-      final short = ClassificationModel.defaultModel;
-      final long = ClassificationModel.values.firstWhere(
+      final short = testCatalogue.defaultModel;
+      final long = testCatalogue.models.firstWhere(
         (m) => m.windowSeconds == 140,
       );
       final shortWindow = buffer.snapshot(short, const Duration(seconds: 200));
@@ -109,10 +95,10 @@ void main() {
   test(
     'warm-up depends on selected duration, sensor rates and boundary gaps',
     () {
-      final buffer = SensorBuffer();
+      final buffer = SensorBuffer(retention: testCatalogue.maximumDuration);
       fill(buffer, 0, 100000);
-      final short = ClassificationModel.defaultModel;
-      final long = ClassificationModel.values.firstWhere(
+      final short = testCatalogue.defaultModel;
+      final long = testCatalogue.models.firstWhere(
         (m) => m.windowSeconds == 140,
       );
       expect(
@@ -141,7 +127,7 @@ void main() {
   test(
     'missing and sparse streams never become warm solely through elapsed time',
     () {
-      final buffer = SensorBuffer();
+      final buffer = SensorBuffer(retention: testCatalogue.maximumDuration);
       for (var ms = 0; ms < 100000; ms += 1000) {
         buffer.add(
           SensorKind.accelerometer,
@@ -149,7 +135,7 @@ void main() {
         );
       }
       final window = buffer.snapshot(
-        ClassificationModel.defaultModel,
+        testCatalogue.defaultModel,
         const Duration(seconds: 100),
       );
       expect(window.fill, 1);
@@ -162,7 +148,7 @@ void main() {
   );
 
   test('half-open windows exclude future and endpoint readings', () {
-    final buffer = SensorBuffer();
+    final buffer = SensorBuffer(retention: testCatalogue.maximumDuration);
     buffer.add(
       SensorKind.accelerometer,
       const SensorReading(Duration.zero, 2, 0, 0),
@@ -173,10 +159,7 @@ void main() {
     );
     expect(
       buffer
-          .snapshot(
-            ClassificationModel.defaultModel,
-            const Duration(seconds: 1),
-          )
+          .snapshot(testCatalogue.defaultModel, const Duration(seconds: 1))
           .features
           .first,
       2,

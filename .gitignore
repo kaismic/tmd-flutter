@@ -50,6 +50,7 @@ app.*.map.json
 
 # Reproducibly prepared models, parity fixtures and Python tooling environment
 /assets/sydney/
+/tools/requirements.local.txt
 /.venv*/
 /artifacts/
 /.pytest_cache/

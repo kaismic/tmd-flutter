@@ -7,7 +7,8 @@ joblib==1.6.0
 scipy==1.18.1
 pyarrow==26.0.1
 onnx==1.22.0
-onnxruntime==1.24.3
+# Match the native runtime shipped by flutter_onnxruntime 1.7.1.
+onnxruntime==1.22.0
 skl2onnx==1.20.0
 onnxmltools==1.16.0
 pytest==9.1.1
