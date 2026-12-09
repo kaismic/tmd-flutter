@@ -1,4 +1,4 @@
-/// Ordered, unscaled float32 input contract shared by both Sydney runs.
+/// Ordered, unscaled float32 input contract for Sydney V2.
 const sydneyFeatureNames = [
   'accelerometer#mean',
   'accelerometer#standard_deviation',
@@ -14,36 +14,21 @@ const sydneyFeatureNames = [
 ];
 
 class ClassificationModel {
-  const ClassificationModel({
-    required this.version,
-    required this.sourceRun,
-    required this.windowSeconds,
-    required this.seed,
-  });
-  final int version;
-  final String sourceRun;
+  const ClassificationModel({required this.windowSeconds, required this.seed});
+  final String sourceRun = '20261104T005620Z-3b08cd99';
   final int windowSeconds;
   final int seed;
-  String get id => 'sydney-v$version-w$windowSeconds-s$seed';
-  String get group => 'Sydney V$version';
-  String get name => '$group · ${windowSeconds}s · seed $seed';
+  String get id => 'sydney-v2-w$windowSeconds-s$seed';
+  String get name => 'Sydney V2 · ${windowSeconds}s · seed $seed';
   String get asset => 'assets/sydney/models/$id.onnx';
   Duration get windowDuration => Duration(seconds: windowSeconds);
   List<String> get featureNames => sydneyFeatureNames;
   List<String> get labels => const ['bus', 'car', 'train'];
 
   static final values = List<ClassificationModel>.unmodifiable([
-    for (final version in [1, 2])
-      for (final seconds in [100, 120, 140])
-        for (final seed in [42, 43, 44])
-          ClassificationModel(
-            version: version,
-            sourceRun: version == 1
-                ? 'sydney-20261007'
-                : '20261104T005620Z-3b08cd99',
-            windowSeconds: seconds,
-            seed: seed,
-          ),
+    for (final seconds in [100, 120, 140])
+      for (final seed in [42, 43, 44])
+        ClassificationModel(windowSeconds: seconds, seed: seed),
   ]);
   static ClassificationModel get defaultModel => values.first;
   static Duration get maximumDuration =>

@@ -50,21 +50,23 @@ def test_numpy_fixtures_are_current():
 def test_complete_bundle_and_native_fixtures():
     output = APP / "assets/sydney"
     manifest = prep.read(output / "manifest.json")
-    assert len(manifest["models"]) == 18
-    assert len({m["id"] for m in manifest["models"]}) == 18
+    expected_ids = [f"sydney-v2-w{w}-s{s}" for w in (100, 120, 140) for s in (42, 43, 44)]
+    assert [model["id"] for model in manifest["models"]] == expected_ids
+    assert {model.stem for model in (output / "models").glob("*.onnx")} == set(expected_ids)
+    assert {fixture.stem for fixture in (output / "fixtures").glob("*.json")} == set(expected_ids)
     assert manifest["maximum_window_seconds"] == 140
     for model in manifest["models"]:
         prep.verify_files(output, {model["asset"]: model["sha256"],
                                   model["fixture_asset"]: model["fixture_sha256"]})
         assert model["ordered_features"] == prep.FEATURES
         assert model["labels"] == prep.LABELS
-        assert model["source_run"] == (prep.V1_RUN if model["version"] == 1 else prep.V2_RUN)
+        assert model["version"] == 2
+        assert model["source_run"] == prep.V2_RUN
         fixture = prep.read(output / model["fixture_asset"])["rows"]
         assert any(all(v is None for v in row["input"]) for row in fixture)
         values = np.array([[np.nan if v is None else v for v in r["input"]] for r in fixture], dtype=np.float32)
         labels, probabilities = prep.session((output / model["asset"]).read_bytes()).run(None, {"features": values})
         prep.assert_predictions(labels, probabilities, [r["label"] for r in fixture],
                                 np.array([r["probabilities"] for r in fixture]))
-        if model["version"] == 2:
-            assert model["heldout_parity"]["rows"] > 0
-            assert model["training_sessions"]
+        assert model["heldout_parity"]["rows"] > 0
+        assert model["training_sessions"]

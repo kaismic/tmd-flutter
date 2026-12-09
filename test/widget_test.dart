@@ -140,43 +140,33 @@ void main() {
     expect(find.text(ClassificationModel.defaultModel.name), findsOneWidget);
   });
 
-  testWidgets(
-    'picker offers both groups, reaches last model and updates selection',
-    (tester) async {
-      final h = Harness(() => Duration.zero);
-      await tester.pumpWidget(
-        MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
-      );
-      await tester.tap(find.textContaining('Selected:'));
-      await tester.pumpAndSettle();
-      expect(find.text('Sydney V1'), findsOneWidget);
-      await tester.scrollUntilVisible(
-        find.text('Sydney V2'),
-        250,
-        scrollable: find.byType(Scrollable).last,
-      );
-      expect(find.text('Sydney V2'), findsOneWidget);
-      final last = find.byKey(ValueKey(ClassificationModel.values.last.id));
-      await tester.scrollUntilVisible(
-        last,
-        300,
-        scrollable: find.byType(Scrollable).last,
-      );
-      await tester.tap(last);
-      await tester.pumpAndSettle();
-      expect(
-        h.orchestrator.selectedModel.id,
-        ClassificationModel.values.last.id,
-      );
-      expect(
-        find.text('Selected: ${ClassificationModel.values.last.name}'),
-        findsOneWidget,
-      );
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump();
-      await h.activities.close();
-    },
-  );
+  testWidgets('Sydney V2 picker reaches the last model and updates selection', (
+    tester,
+  ) async {
+    final h = Harness(() => Duration.zero);
+    await tester.pumpWidget(
+      MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
+    );
+    await tester.tap(find.textContaining('Selected:'));
+    await tester.pumpAndSettle();
+    expect(find.text('Select Sydney V2 Model'), findsOneWidget);
+    final last = find.byKey(ValueKey(ClassificationModel.values.last.id));
+    await tester.scrollUntilVisible(
+      last,
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.tap(last);
+    await tester.pumpAndSettle();
+    expect(h.orchestrator.selectedModel.id, ClassificationModel.values.last.id);
+    expect(
+      find.text('Selected: ${ClassificationModel.values.last.name}'),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    await h.activities.close();
+  });
 
   testWidgets(
     'early predictions enter history and remain limited to ten entries',

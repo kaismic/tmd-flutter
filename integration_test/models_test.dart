@@ -8,7 +8,7 @@ import 'package:tmd_prototype/vehicle_classifier.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   testWidgets(
-    'native ONNX parity for all 18 models, including missing features',
+    'native ONNX parity for all nine Sydney V2 models, including missing features',
     (tester) async {
       final classifier = VehicleClassifier();
       try {

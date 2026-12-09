@@ -82,36 +82,25 @@ class _DetectorPageState extends State<DetectorPage> {
     final selected = await showDialog<ClassificationModel>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Select Classifier Model'),
+        title: const Text('Select Sydney V2 Model'),
         content: SizedBox(
           width: double.maxFinite,
           child: ListView(
             shrinkWrap: true,
             children: [
-              for (final version in [1, 2]) ...[
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    'Sydney V$version',
-                    style: Theme.of(context).textTheme.titleMedium,
+              for (final model in ClassificationModel.values)
+                ListTile(
+                  key: ValueKey(model.id),
+                  title: Text(
+                    'XGBoost · ${model.windowSeconds}s · seed ${model.seed}',
                   ),
+                  subtitle: Text(model.sourceRun),
+                  selected: model.id == _orchestrator.selectedModel.id,
+                  trailing: model.id == _orchestrator.selectedModel.id
+                      ? const Icon(Icons.check)
+                      : null,
+                  onTap: () => Navigator.pop(context, model),
                 ),
-                for (final model in ClassificationModel.values.where(
-                  (m) => m.version == version,
-                ))
-                  ListTile(
-                    key: ValueKey(model.id),
-                    title: Text(
-                      'XGBoost · ${model.windowSeconds}s · seed ${model.seed}',
-                    ),
-                    subtitle: Text(model.sourceRun),
-                    selected: model.id == _orchestrator.selectedModel.id,
-                    trailing: model.id == _orchestrator.selectedModel.id
-                        ? const Icon(Icons.check)
-                        : null,
-                    onTap: () => Navigator.pop(context, model),
-                  ),
-              ],
             ],
           ),
         ),

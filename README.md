@@ -7,34 +7,27 @@ before and during detection.
 
 ## Models
 
-The picker contains exactly 18 XGBoost models, grouped by Sydney version, then
+The picker contains nine Sydney V2 XGBoost models, one for each combination of
 window length (100/120/140 seconds) and seed (42/43/44). The default is
-**Sydney V1 · 100s · seed 42**. Selection lasts for the current app session.
+**Sydney V2 · 100s · seed 42**. Selection lasts for the current app session.
 Selecting a model during detection preserves the recordings already collected.
 
-- **V1:** the nine validated full-cohort exports from
-  the `transport-mode-benchmark` bundle, originating from
-  `ml/sydney-tmd-v1/runs/sydney-20261007`. The original saved final model is
-  100 seconds/seed 42; the benchmark reconstructed the other eight from saved
-  winners without repeating tuning.
-- **V2:** nine reconstructions from
-  `ml/sydney-tmd-v2/runs/20261104T005620Z-3b08cd99`. Each window/seed uses its
-  own saved winning parameters and original training-session split, including
-  median imputation, missing indicators and balanced training class weights.
-  Held-out sessions do not enter training. No tuning is repeated.
+The models are reconstructed from `sydney-tmd-v2/runs/20261104T005620Z-3b08cd99`.
+Each window/seed uses its own saved winning parameters and original
+training-session split, including median imputation, missing indicators and
+balanced training class weights. Held-out sessions do not enter training.
+No tuning is repeated.
 
-The five legacy classifiers are no longer offered. Both Sydney versions use
-11 float32 magnitude features, ordered as accelerometer and gyroscope
-mean/population standard deviation/range/minimum, then magnetometer population
-standard deviation/range/minimum. Original sensor units are preserved.
+The models use 11 float32 magnitude features, ordered as accelerometer and
+gyroscope mean/population standard deviation/range/minimum, then magnetometer
+population standard deviation/range/minimum. Original sensor units are preserved.
 GPS collection and its dependency/permission declarations have been removed.
 
 ## Prepare the model assets
 
 ONNX models, the bundle manifest and native parity fixtures are generated and
 ignored by Git. **Prepare the complete bundle before building or testing.**
-The source runs and benchmark bundle must be present locally. Their files are
-read-only inputs; preparation never changes any training or benchmark repository.
+The saved Sydney V2 run is the only source input and is mounted read-only.
 
 Use Docker to reproduce V2's original **Linux/Python 3.12.16** environment.
 A Windows reconstruction with the same numerical package versions did not
@@ -42,28 +35,23 @@ reproduce every saved held-out prediction. The exporter checks environment and
 source checksums, refits the nine pipelines, checks all saved held-out
 predictions, and checks ONNX/Python parity including individual/all-missing
 features. Labels must match exactly and probabilities must agree within
-`rtol=1e-5, atol=1e-6`. It writes `manifest.json` last, only after all 18
-models pass. Do not build from a partially generated bundle.
+`rtol=1e-5, atol=1e-6`. It writes `manifest.json` last, only after all nine
+models pass. If you have an older bundle, rerun preparation before building.
+A successful export removes previously generated Sydney V1 models and fixtures.
 
 Run the following in PowerShell from the `tmd-flutter` directory. The example
-assumes `transport-mode-benchmark` and `sydney-tmd-v2` are sibling checkouts.
-Set `$v1Bundle` and `$v2Run` to the actual artifact directories if yours are
-elsewhere. You need the generated V1 benchmark bundle (its manifest, models and
-fixtures) and the saved V2 run (its metadata, feature tables and evaluation
-outputs). Obtain those artifacts separately if all you have are the source
-checkouts. Keep the V2 run directory named `20261104T005620Z-3b08cd99`.
+assumes `sydney-tmd-v2` is a sibling checkout. Set `$v2Run` to the saved run
+directory if it is elsewhere. You need the saved run's metadata, feature tables
+and evaluation outputs. Obtain those artifacts separately if you only have the
+source checkout. Keep the run directory named `20261104T005620Z-3b08cd99`.
 
 ```powershell
 $appDirectory = (Get-Location).Path
 $reposDirectory = Split-Path -Parent $appDirectory
 $v2RunId = '20261104T005620Z-3b08cd99'
-$v1Bundle = Join-Path $reposDirectory 'transport-mode-benchmark/assets/benchmark'
 $v2Run = Join-Path $reposDirectory "sydney-tmd-v2/runs/$v2RunId"
 $bundleOutput = Join-Path $appDirectory 'assets/sydney'
 
-if (-not (Test-Path -LiteralPath (Join-Path $v1Bundle 'manifest.json') -PathType Leaf)) {
-    throw "V1 benchmark manifest missing from '$v1Bundle'. Set `$v1Bundle to the generated bundle directory."
-}
 if (-not (Test-Path -LiteralPath (Join-Path $v2Run 'identity.json') -PathType Leaf)) {
     throw "V2 run identity missing from '$v2Run'. Set `$v2Run to the saved run directory."
 }
@@ -75,10 +63,9 @@ docker build -f tools/Dockerfile -t tmd-detector-export .
 if ($LASTEXITCODE -ne 0) { throw 'Exporter image build failed.' }
 New-Item -ItemType Directory -Force -Path $bundleOutput | Out-Null
 docker run --rm `
-    --mount "type=bind,source=$v1Bundle,target=/inputs/v1,readonly" `
     --mount "type=bind,source=$v2Run,target=/inputs/$v2RunId,readonly" `
     --mount "type=bind,source=$bundleOutput,target=/output" `
-    tmd-detector-export --v1-bundle /inputs/v1 --v2-run "/inputs/$v2RunId" --output /output
+    tmd-detector-export --v2-run "/inputs/$v2RunId" --output /output
 if ($LASTEXITCODE -ne 0) { throw 'Model export failed.' }
 flutter pub get
 flutter run
@@ -88,14 +75,12 @@ An existing original training image can be reused with
 `--build-arg BASE_IMAGE=sydney-tmd-v2-study:latest` in the build command. Otherwise
 the Dockerfile uses the pinned Python base and installs
 `tools/requirements.txt`. Rebuild `tmd-detector-export` if you previously built
-it from an older checkout. The image includes the exporter script, and the two
-input mounts supply the artifacts it reads.
+it from an older checkout. The image includes the exporter script.
 
 The manifest records model/fixture hashes, source run and selection hashes,
 training-session identities, winners, parity counts/errors and the actual
-export environment. V1 model bytes are copied unchanged. The native fixtures
-contain representative feature vectors and missing-feature cases, with no raw
-recordings or participant names.
+export environment. The native fixtures contain representative feature vectors
+and missing-feature cases, with no raw recordings or participant names.
 
 ## Detection and warm-up
 
@@ -194,13 +179,5 @@ selection, early-result history and narrow screens. Mode tests cover immediate
 ONNX startup, activity-permission bypass, ignored activity events, switching
 modes between runs, and cleanup of pending startup/inference on Stop.
 
-The prepared bundle passed **77,640 ONNX parity cases**. V2 reconstruction
-matched **7,720 saved held-out predictions/probability vectors exactly**; maximum
-ONNX probability error across all exports was **1.7881393e-7**.
-
-Validation on 7 November 2026: **38 Flutter tests** and **5 Python tests** passed;
-static analysis reported no issues and the Android debug APK built successfully.
-All 18 packaged model and fixture hashes matched the validated bundle. Native
-Android inference and live sensor/activity behavior remain unverified: no
-Android device was connected, and existing emulator directories had no usable
-AVD profiles. Run the integration test above on a device to complete that check.
+The original Sydney V2 reconstruction matched **7,720 saved held-out
+predictions and probability vectors exactly**.

@@ -1,10 +1,9 @@
-"""Reproduce the detector bundle from trusted local runs; source trees are read-only."""
+"""Reproduce the detector bundle from the saved Sydney V2 run."""
 import argparse
 import hashlib
 import importlib.metadata
 import json
 import platform
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -21,9 +20,9 @@ from skl2onnx.common.shape_calculator import calculate_linear_classifier_output_
 from onnxmltools.convert.xgboost.operator_converters.XGBoost import convert_xgboost
 
 APP = Path(__file__).resolve().parents[1]
-ROOT = APP.parents[1]
-V1_RUN = "sydney-20261007"
 V2_RUN = "20261104T005620Z-3b08cd99"
+WINDOWS = (100, 120, 140)
+SEEDS = (42, 43, 44)
 FEATURES = [f"{sensor}#{stat}" for sensor in ["accelerometer", "gyroscope", "magnetometer"]
             for stat in (["mean", "standard_deviation", "range", "minimum"]
                          if sensor != "magnetometer" else ["standard_deviation", "range", "minimum"])]
@@ -144,46 +143,14 @@ def small_fixture(source):
     return selected
 
 
-def descriptor(version, window, seed):
-    model_id = f"sydney-v{version}-w{window}-s{seed}"
-    return {"id": model_id, "version": version, "family": "xgboost",
-            "source_run": V1_RUN if version == 1 else V2_RUN,
+def descriptor(window, seed):
+    model_id = f"sydney-v2-w{window}-s{seed}"
+    return {"id": model_id, "version": 2, "family": "xgboost", "source_run": V2_RUN,
             "window_seconds": window, "seed": seed, "asset": f"models/{model_id}.onnx",
             "fixture_asset": f"fixtures/{model_id}.json",
             "ordered_features": FEATURES, "labels": LABELS,
             "input": {"name": "features", "dtype": "float32", "shape": [1, 11]},
             "outputs": {"label": "label", "probabilities": "probabilities"}}
-
-
-def copy_v1(bundle, output):
-    manifest = read(bundle / "manifest.json")
-    if manifest["source_run"] != V1_RUN:
-        raise ValueError("Unexpected V1 source run")
-    expected_ids = {f"sydney-v1-w{w}-s{s}" for w in [100, 120, 140] for s in [42, 43, 44]}
-    if {m["id"] for m in manifest["models"]} != expected_ids or len(manifest["models"]) != 9:
-        raise ValueError("Expected exactly nine V1 models")
-    models = []
-    for original in manifest["models"]:
-        if original["ordered_features"] != FEATURES or original["labels"] != LABELS:
-            raise ValueError("Unexpected V1 feature/label contract")
-        verify_files(bundle, {original["asset"]: original["sha256"],
-                              original["fixture_asset"]: original["fixture_sha256"]})
-        fixture = read(bundle / original["fixture_asset"])["rows"]
-        values = np.asarray([[np.nan if v is None else v for v in r["input"]] for r in fixture], dtype=np.float32)
-        labels, probabilities = session((bundle / original["asset"]).read_bytes()).run(None, {"features": values})
-        error = assert_predictions(labels, probabilities, [r["label"] for r in fixture],
-                                   np.asarray([r["probabilities"] for r in fixture]))
-        model = descriptor(1, original["window_seconds"], original["seed"])
-        shutil.copyfile(bundle / original["asset"], output / model["asset"])
-        write(output / model["fixture_asset"], {"rows": small_fixture(fixture)})
-        model.update(sha256=sha(output / model["asset"]),
-                     fixture_sha256=sha(output / model["fixture_asset"]),
-                     parity={"rows": len(values), "max_absolute_error": error, "rtol": RTOL, "atol": ATOL},
-                     source_bundle_sha256=sha(bundle / "manifest.json"),
-                     source_prepared_sha256=manifest["source_prepared_sha256"])
-        models.append(model)
-        print(f"{model['id']}: V1 parity {len(values)} rows, max error {error:.3g}", flush=True)
-    return models
 
 
 def reconstruct_v2(run, output):
@@ -199,20 +166,20 @@ def reconstruct_v2(run, output):
         raise ValueError(f"Install tools/requirements.txt; numerical versions differ: {versions}")
     config = identity["configuration"]
     if (config["feature_names"] != FEATURES or config["labels"] != dict(zip(LABELS, range(3)))
-            or config["windows_seconds"] != [100, 120, 140]
-            or config["seeds"] != [42, 43, 44] or config["model_families"] != ["xgboost"]):
+            or config["windows_seconds"] != list(WINDOWS)
+            or config["seeds"] != list(SEEDS) or config["model_families"] != ["xgboost"]):
         raise ValueError("Unexpected V2 model contract")
     evaluated = read(run / "evaluated.json")
     if evaluated["prepared"] != sha(run / "prepared.json"):
         raise ValueError("Evaluation does not match preparation")
-    frames = {w: pd.read_parquet(run / f"features-{w}.parquet") for w in [100, 120, 140]}
+    frames = {w: pd.read_parquet(run / f"features-{w}.parquet") for w in WINDOWS}
     splits = read(run / "splits.json")["outer"]
-    if len(splits) != 3:
+    if len(splits) != len(SEEDS):
         raise ValueError("Expected one outer split per seed")
     models = []
     for index, fold in enumerate(splits):
         seed = fold["seed"]
-        if seed not in [42, 43, 44] or fold["id"] != "session-split":
+        if seed not in SEEDS or fold["id"] != "session-split":
             raise ValueError("Unexpected outer split")
         directory = run / f"outer/fold-{index:03d}-seed-{seed}"
         if directory.relative_to(run).as_posix() not in evaluated["bundles"]:
@@ -245,7 +212,7 @@ def reconstruct_v2(run, output):
             model_bytes = export_pipeline(pipeline)
             values = parity_inputs(frame)
             labels, probabilities, error = verify(pipeline, model_bytes, values)
-            model = descriptor(2, window, seed)
+            model = descriptor(window, seed)
             (output / model["asset"]).write_bytes(model_bytes)
             write(output / model["fixture_asset"], {"rows": small_fixture(rows(values, labels, probabilities))})
             model.update(sha256=sha(output / model["asset"]),
@@ -261,26 +228,29 @@ def reconstruct_v2(run, output):
     return models
 
 
-def prepare(v1_bundle, v2_run, output):
-    v1_bundle, v2_run, output = [Path(p).resolve() for p in [v1_bundle, v2_run, output]]
+def prepare(v2_run, output):
+    v2_run, output = Path(v2_run).resolve(), Path(output).resolve()
     identity = read(v2_run / "identity.json")
     if platform.system() != "Linux" or platform.python_version() != identity["environment"]["python"]:
         raise ValueError("Reconstruct V2 in Linux with its recorded Python version; use tools/Dockerfile")
-    if any(output.is_relative_to(source) or source.is_relative_to(output)
-           for source in [v1_bundle, v2_run]):
-        raise ValueError("Output must be separate from source artifacts")
+    if output.is_relative_to(v2_run) or v2_run.is_relative_to(output):
+        raise ValueError("Output must be separate from the source run")
     (output / "models").mkdir(parents=True, exist_ok=True)
     (output / "fixtures").mkdir(exist_ok=True)
     # A failure must never leave a completion manifest advertising partial models.
     (output / "manifest.json").unlink(missing_ok=True)
-    models = copy_v1(v1_bundle, output) + reconstruct_v2(v2_run, output)
-    models.sort(key=lambda m: (m["version"], m["window_seconds"], m["seed"]))
-    expected = {f"sydney-v{v}-w{w}-s{s}" for v in [1, 2] for w in [100, 120, 140] for s in [42, 43, 44]}
-    if {m["id"] for m in models} != expected or len(models) != 18:
+    models = reconstruct_v2(v2_run, output)
+    models.sort(key=lambda m: (m["window_seconds"], m["seed"]))
+    expected = {f"sydney-v2-w{w}-s{s}" for w in WINDOWS for s in SEEDS}
+    if {m["id"] for m in models} != expected or len(models) != len(expected):
         raise ValueError("Incomplete model catalogue")
+    # Flutter packages every file in these directories, including older exports.
+    for pattern in ("models/sydney-v1-*.onnx", "fixtures/sydney-v1-*.json"):
+        for path in output.glob(pattern):
+            path.unlink(missing_ok=True)
     write(output / "manifest.json", {"schema_version": 1, "models": models,
         "maximum_window_seconds": max(m["window_seconds"] for m in models),
-        "v2_source_environment": read(v2_run / "identity.json")["environment"],
+        "v2_source_environment": identity["environment"],
         "export_environment": {"python": platform.python_version(),
             **{n: importlib.metadata.version(n) for n in NUMERICAL +
                ["onnx", "onnxruntime", "skl2onnx", "onnxmltools"]}}})
@@ -289,8 +259,7 @@ def prepare(v1_bundle, v2_run, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--v1-bundle", type=Path, default=ROOT / "apps/transport-mode-benchmark/assets/benchmark")
-    parser.add_argument("--v2-run", type=Path, default=ROOT / f"ml/sydney-tmd-v2/runs/{V2_RUN}")
+    parser.add_argument("--v2-run", type=Path, default=APP.parent / f"sydney-tmd-v2/runs/{V2_RUN}")
     parser.add_argument("--output", type=Path, default=APP / "assets/sydney")
     args = parser.parse_args()
-    prepare(args.v1_bundle, args.v2_run, args.output)
+    prepare(args.v2_run, args.output)

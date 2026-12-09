@@ -18,15 +18,14 @@ void fill(SensorBuffer buffer, int startMs, int endMs) {
 void main() {
   test('exact catalogue, default, source identities and maximum duration', () {
     final models = ClassificationModel.values;
-    expect(models.length, 18);
-    expect(models.map((m) => m.id).toSet().length, 18);
-    expect(ClassificationModel.defaultModel.id, 'sydney-v1-w100-s42');
+    expect(models.map((m) => m.id), [
+      for (final window in [100, 120, 140])
+        for (final seed in [42, 43, 44]) 'sydney-v2-w$window-s$seed',
+    ]);
+    expect(ClassificationModel.defaultModel.id, 'sydney-v2-w100-s42');
     expect(ClassificationModel.maximumDuration.inSeconds, 140);
     for (final model in models) {
-      expect(
-        model.sourceRun,
-        model.version == 1 ? 'sydney-20261007' : '20261104T005620Z-3b08cd99',
-      );
+      expect(model.sourceRun, '20261104T005620Z-3b08cd99');
       expect(model.labels, ['bus', 'car', 'train']);
       expect(model.featureNames.length, 11);
     }
