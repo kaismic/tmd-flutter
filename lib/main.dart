@@ -1,6 +1,8 @@
 import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_activity_recognition/flutter_activity_recognition.dart';
+
 import 'detection_orchestrator.dart';
 import 'models/classification_model.dart';
 import 'models/inference_mode.dart';
@@ -151,6 +153,34 @@ class _DetectorPageState extends State<DetectorPage> {
     }
   }
 
+  Future<void> _showInferenceIntervalPicker() async {
+    final selected = await showDialog<int>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Select Inference Interval'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final seconds
+                in DetectionOrchestrator.inferenceIntervalOptions)
+              ListTile(
+                title: Text('$seconds seconds'),
+                selected: seconds == _orchestrator.inferenceIntervalSeconds,
+                trailing: seconds == _orchestrator.inferenceIntervalSeconds
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () => Navigator.pop(context, seconds),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (selected != null && mounted) {
+      setState(() => _orchestrator.setInferenceInterval(selected));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -211,6 +241,14 @@ class _DetectorPageState extends State<DetectorPage> {
                     'Inference: ${_orchestrator.inferenceMode.label}',
                     textAlign: TextAlign.center,
                   ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _showInferenceIntervalPicker,
+                icon: const Icon(Icons.timer_outlined),
+                label: Text(
+                  'Inference interval: ${_orchestrator.inferenceIntervalSeconds} s',
                 ),
               ),
               const SizedBox(height: 8),

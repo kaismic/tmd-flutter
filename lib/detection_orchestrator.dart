@@ -1,5 +1,7 @@
 import 'dart:async';
+
 import 'package:flutter_activity_recognition/flutter_activity_recognition.dart';
+
 import 'models/classification_model.dart';
 import 'models/inference_mode.dart';
 import 'models/transport_state.dart';
@@ -7,7 +9,7 @@ import 'sensor_service.dart';
 import 'vehicle_classifier.dart';
 
 /// Collection is gated by activity recognition or runs continuously in ONNX-only
-/// mode. Both modes share the one-second timer and selected trailing window.
+/// mode. Both modes use the selected inference interval and trailing window.
 class DetectionOrchestrator {
   DetectionOrchestrator({
     SensorService? sensorService,
@@ -33,6 +35,9 @@ class DetectionOrchestrator {
   ClassificationModel get selectedModel => _selected;
   InferenceMode _inferenceMode = InferenceMode.activityRecognitionFirst;
   InferenceMode get inferenceMode => _inferenceMode;
+  static const inferenceIntervalOptions = [5, 10, 15, 30, 60];
+  int _inferenceIntervalSeconds = inferenceIntervalOptions.first;
+  int get inferenceIntervalSeconds => _inferenceIntervalSeconds;
   bool running = false;
   bool inVehicle = false;
   bool _ready = false;
@@ -51,6 +56,15 @@ class DetectionOrchestrator {
       throw StateError('Stop detection before changing inference mode.');
     }
     _inferenceMode = mode;
+  }
+
+  void setInferenceInterval(int seconds) {
+    if (_disposed || seconds == _inferenceIntervalSeconds) return;
+    if (!inferenceIntervalOptions.contains(seconds)) {
+      throw ArgumentError.value(seconds, 'seconds', 'Unsupported interval');
+    }
+    _inferenceIntervalSeconds = seconds;
+    if (_ready) _scheduleInference();
   }
 
   void setSelectedModel(ClassificationModel model) {
@@ -139,10 +153,7 @@ class DetectionOrchestrator {
         await _sensors.start();
         if (!_active(collection)) return;
         _ready = true;
-        _timer = Timer.periodic(
-          const Duration(seconds: 1),
-          (_) => unawaited(_tick()),
-        );
+        _scheduleInference();
         unawaited(_loadSelection());
       } catch (_) {
         if (_active(collection)) {
@@ -155,6 +166,14 @@ class DetectionOrchestrator {
         }
       }
     });
+  }
+
+  void _scheduleInference() {
+    _timer?.cancel();
+    _timer = Timer.periodic(
+      Duration(seconds: _inferenceIntervalSeconds),
+      (_) => unawaited(_tick()),
+    );
   }
 
   bool _active(int collection) =>
@@ -238,7 +257,7 @@ class DetectionOrchestrator {
         _emit(
           TransportState.vehicle(
             VehicleInference(window: window, collectionId: collection),
-            message: 'Prediction unavailable; retrying next second',
+            message: 'Prediction unavailable. Retrying at the next interval.',
           ),
         );
       }

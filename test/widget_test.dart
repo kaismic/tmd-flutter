@@ -8,6 +8,7 @@ import 'package:tmd_prototype/models/transport_state.dart';
 import 'package:tmd_prototype/sensor_buffer.dart';
 import 'package:tmd_prototype/widgets/current_state_card.dart';
 import 'package:tmd_prototype/widgets/history_row.dart';
+
 import 'fakes.dart';
 
 TransportState prediction({int seconds = 1}) {
@@ -60,8 +61,8 @@ void main() {
       final selector = find.byKey(const ValueKey('inference-mode-selector'));
       expect(tester.widget<OutlinedButton>(selector).onPressed, isNull);
       h.sensors.sample();
-      now = const Duration(seconds: 1);
-      await tester.pump(const Duration(seconds: 1));
+      now = const Duration(seconds: 5);
+      await tester.pump(const Duration(seconds: 5));
       await tester.pump();
       expect(h.orchestrator.currentState.label, 'Car');
       expect(find.textContaining('Warm-up incomplete'), findsWidgets);
@@ -74,6 +75,40 @@ void main() {
       await h.activities.close();
     },
   );
+
+  testWidgets('interval picker offers the supported choices and applies them', (
+    tester,
+  ) async {
+    var now = Duration.zero;
+    final h = Harness(() => now, inferenceMode: InferenceMode.alwaysOnnx);
+    await tester.pumpWidget(
+      MaterialApp(home: DetectorPage(orchestrator: h.orchestrator)),
+    );
+    await tester.tap(find.text('Inference interval: 5 s'));
+    await tester.pumpAndSettle();
+    expect(find.byType(ListTile), findsNWidgets(5));
+    for (final seconds in [5, 10, 15, 30, 60]) {
+      expect(find.text('$seconds seconds'), findsOneWidget);
+    }
+    await tester.tap(find.text('10 seconds'));
+    await tester.pumpAndSettle();
+    expect(find.text('Inference interval: 10 s'), findsOneWidget);
+    await tester.tap(find.text('Start Detection'));
+    await tester.pump();
+    h.sensors.sample();
+    now = const Duration(seconds: 5);
+    await tester.pump(const Duration(seconds: 5));
+    expect(h.classifier.predictions, isEmpty);
+    now = const Duration(seconds: 10);
+    await tester.pump(const Duration(seconds: 5));
+    expect(h.classifier.predictions.length, 1);
+    await tester.tap(find.text('Stop Detection'));
+    await tester.pump();
+    expect(find.text('Inference interval: 10 s'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    await h.activities.close();
+  });
 
   testWidgets(
     'early result shows mode, confidence, identity, progress and coverage',
@@ -157,8 +192,8 @@ void main() {
       await tester.pump();
       h.sensors.sample();
       for (var i = 1; i <= 12; i++) {
-        now = Duration(seconds: i);
-        await tester.pump(const Duration(seconds: 1));
+        now = Duration(seconds: i * 5);
+        await tester.pump(const Duration(seconds: 5));
         await tester.pump();
       }
       expect(find.text('10/10'), findsOneWidget);
@@ -189,7 +224,7 @@ void main() {
       await tester.pump();
       h.vehicle();
       await tester.pump();
-      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 5));
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       await tester.pump();

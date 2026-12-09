@@ -106,8 +106,8 @@ Use the **Inference** selector while detection is stopped to choose:
    sensors and ONNX inference run when activity recognition reports a vehicle
    and stop when that activity ends.
 2. **Always use ONNX**: assume a vehicle and start sensor collection immediately
-   on **Start Detection**, classifying bus, car or train every second until
-   stopped. This mode bypasses the activity-recognition API, its permission
+   on **Start Detection**, classifying bus, car or train at the selected interval
+   until stopped. This mode bypasses the activity-recognition API, its permission
    request and its event stream. Walking/still/running/cycling are not model
    outputs in this mode.
 
@@ -116,14 +116,20 @@ Stop detection before changing inference mode; the selector is disabled during
 a run and its tooltip explains this. Classification models remain selectable
 during inference in both modes, preserving the shared sensor buffer.
 
+Use **Inference interval** to choose **5**, **10**, **15**, **30**, or
+**60 seconds** between ONNX predictions in either mode. The default is
+**5 seconds**. You can change the interval during detection. The next prediction
+is scheduled using the new interval, and collection continues throughout.
+The selection lasts for the current app session and is retained after Stop.
+
 Stopping detection clears all recordings. Both modes use the same warm-up,
 buffering and error handling described below. Collection requests about
 60 Hz accelerometer, 5 Hz gyroscope and 5 Hz magnetometer; actual delivery
 depends on the device. A rate cap with delivery-jitter allowance bounds memory.
 
 The app retains the last **140 seconds**, calculated from the longest model
-duration in the catalogue. Each one-second tick extracts the selected model's
-trailing window from this shared buffer. Timestamps use a monotonic clock.
+duration in the catalogue. Each scheduled prediction extracts the selected
+model's trailing window from this shared buffer. Timestamps use a monotonic clock.
 Readings expire even if a sensor stops delivering data.
 
 Inference starts with available samples instead of waiting for a full window.
@@ -182,7 +188,7 @@ python -m venv .venv
 Reference-fixture generation is needed only when intentionally updating the
 extractor contract; its small synthetic outputs are tracked under `test/fixtures`.
 The tests cover short/missing/duplicate/constant readings, selected-window
-slicing, maximum retention, coverage recovery, one-second scheduling, model
+slicing, maximum retention, coverage recovery, interval scheduling, model
 switches, load/prediction failures, stop/restart, native resource cleanup, picker
 selection, early-result history and narrow screens. Mode tests cover immediate
 ONNX startup, activity-permission bypass, ignored activity events, switching

@@ -1,10 +1,12 @@
 import 'dart:async';
+
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_activity_recognition/flutter_activity_recognition.dart';
 import 'package:tmd_prototype/models/classification_model.dart';
 import 'package:tmd_prototype/models/inference_mode.dart';
 import 'package:tmd_prototype/models/transport_state.dart';
+
 import 'fakes.dart';
 
 void main() {
@@ -31,7 +33,7 @@ void main() {
         expect(h.sensors.starts, 0);
         h.walking();
         clock.flushMicrotasks();
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         expect(h.states.last.activityType, ActivityType.WALKING);
         expect(h.classifier.predictions, isEmpty);
         h.vehicle();
@@ -66,10 +68,10 @@ void main() {
         h.walking();
         h.activities.addError(StateError('Activity recognition unavailable'));
         clock.flushMicrotasks();
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         expect(h.classifier.predictions.length, 1);
         expect(h.states.last.label, 'Car');
-        expect(h.states.last.vehicleInference!.window.fill, .01);
+        expect(h.states.last.vehicleInference!.window.fill, .05);
         expect(h.sensors.stops, 0);
         unawaited(h.orchestrator.stop());
         clock.flushMicrotasks();
@@ -91,10 +93,10 @@ void main() {
       unawaited(h.orchestrator.start());
       clock.flushMicrotasks();
       h.sensors.sample();
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       h.orchestrator.setSelectedModel(ClassificationModel.values.last);
       clock.flushMicrotasks();
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       expect(h.sensors.starts, 1);
       expect(
         h.states.last.vehicleInference!.window.model.id,
@@ -102,7 +104,7 @@ void main() {
       );
       expect(
         h.states.last.vehicleInference!.window.recordedDuration.inSeconds,
-        2,
+        10,
       );
       expect(h.classifier.predictions.length, 2);
       unawaited(h.dispose());
@@ -167,7 +169,7 @@ void main() {
       unawaited(h.orchestrator.start());
       clock.flushMicrotasks();
       h.sensors.sample();
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       expect(permissionRequests, 1);
       expect(h.states.last.hasPrediction, isTrue);
       unawaited(h.dispose());
@@ -188,7 +190,7 @@ void main() {
         unawaited(h.orchestrator.start());
         clock.flushMicrotasks();
         h.sensors.sample();
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         unawaited(h.orchestrator.stop());
         clock.flushMicrotasks();
         prediction.complete((VehicleMode.bus, .9));
@@ -199,11 +201,11 @@ void main() {
         unawaited(h.orchestrator.start());
         clock.flushMicrotasks();
         h.sensors.sample();
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         expect(h.states.last.label, 'Car');
         expect(
           h.states.last.vehicleInference!.window.recordedDuration.inSeconds,
-          1,
+          5,
         );
         expect(clock.periodicTimerCount, 1);
         unawaited(h.dispose());
@@ -253,28 +255,44 @@ void main() {
   }
 
   test(
-    'one-second predictions start early, with no fabricated warm-up labels',
+    'predictions default to a five-second interval, with no fabricated warm-up labels',
     () {
       scenario((clock, h) {
         expect(h.states.where((s) => s.hasPrediction), isEmpty);
-        clock.elapse(const Duration(milliseconds: 999));
+        clock.elapse(const Duration(milliseconds: 4999));
         expect(h.classifier.predictions, isEmpty);
         clock.elapse(const Duration(milliseconds: 1));
         expect(h.classifier.predictions.length, 1);
         expect(h.states.last.label, 'Car');
-        expect(h.states.last.vehicleInference!.window.fill, .01);
-        clock.elapse(const Duration(seconds: 2));
+        expect(h.states.last.vehicleInference!.window.fill, .05);
+        clock.elapse(const Duration(seconds: 10));
         expect(h.classifier.predictions.length, 3);
       });
     },
   );
+
+  test('changing the interval reschedules predictions during collection', () {
+    scenario((clock, h) {
+      clock.elapse(const Duration(seconds: 2));
+      h.orchestrator.setInferenceInterval(30);
+      clock.elapse(const Duration(seconds: 29));
+      expect(h.classifier.predictions, isEmpty);
+      clock.elapse(const Duration(seconds: 1));
+      expect(h.classifier.predictions.length, 1);
+      clock.elapse(const Duration(seconds: 30));
+      expect(h.classifier.predictions.length, 2);
+      expect(h.sensors.starts, 1);
+      expect(h.classifier.loads.length, 1);
+      expect(clock.periodicTimerCount, 1);
+    });
+  });
 
   test(
     'empty sensors show waiting and never run an all-imputed prediction',
     () {
       scenario((clock, h) {
         h.sensors.buffer.clear();
-        clock.elapse(const Duration(seconds: 3));
+        clock.elapse(const Duration(seconds: 15));
         expect(h.classifier.predictions, isEmpty);
         expect(h.states.last.message, contains('usable sensor'));
         expect(h.states.last.hasPrediction, isFalse);
@@ -288,7 +306,7 @@ void main() {
       scenario((clock, h) {
         final prediction = Completer<(VehicleMode, double)>();
         h.classifier.predictionGate = prediction;
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         final model = ClassificationModel.values.last;
         h.orchestrator.setSelectedModel(ClassificationModel.values[3]);
         h.orchestrator.setSelectedModel(model);
@@ -297,11 +315,11 @@ void main() {
         clock.flushMicrotasks();
         expect(h.states.where((s) => s.hasPrediction), isEmpty);
         h.classifier.predictionGate = null;
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         expect(h.states.last.vehicleInference!.window.model.id, model.id);
         expect(
           h.states.last.vehicleInference!.window.recordedDuration.inSeconds,
-          2,
+          10,
         );
         expect(h.sensors.starts, 1);
         expect(h.classifier.maximumConcurrent, 1);
@@ -314,13 +332,13 @@ void main() {
       h.classifier.failLoad = true;
       h.orchestrator.setSelectedModel(ClassificationModel.values.last);
       clock.flushMicrotasks();
-      clock.elapse(const Duration(seconds: 2));
+      clock.elapse(const Duration(seconds: 10));
       expect(h.states.last.message, contains('could not be loaded'));
       expect(h.classifier.predictions, isEmpty);
       h.classifier.failLoad = false;
       h.orchestrator.setSelectedModel(ClassificationModel.values.last);
       clock.flushMicrotasks();
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       expect(h.states.last.hasPrediction, isTrue);
     });
   });
@@ -331,13 +349,13 @@ void main() {
       h.classifier.loadGate = loading;
       h.orchestrator.setSelectedModel(ClassificationModel.values.last);
       clock.flushMicrotasks();
-      clock.elapse(const Duration(seconds: 3));
+      clock.elapse(const Duration(seconds: 15));
       expect(h.classifier.predictions, isEmpty);
       loading.complete();
       clock.flushMicrotasks();
       final prediction = Completer<(VehicleMode, double)>();
       h.classifier.predictionGate = prediction;
-      clock.elapse(const Duration(seconds: 3));
+      clock.elapse(const Duration(seconds: 15));
       expect(h.classifier.predictions.length, 1);
       prediction.complete((VehicleMode.car, .8));
       clock.flushMicrotasks();
@@ -350,7 +368,7 @@ void main() {
       scenario((clock, h) {
         final prediction = Completer<(VehicleMode, double)>();
         h.classifier.predictionGate = prediction;
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         h.walking();
         clock.flushMicrotasks();
         prediction.complete((VehicleMode.train, .9));
@@ -358,17 +376,17 @@ void main() {
         expect(h.states.last.activityType, ActivityType.WALKING);
         expect(h.sensors.buffer.length, 0);
         expect(h.classifier.closed, isTrue);
-        clock.elapse(const Duration(seconds: 2));
+        clock.elapse(const Duration(seconds: 10));
         expect(h.classifier.predictions.length, 1);
         h.classifier.predictionGate = null;
         h.vehicle();
         clock.flushMicrotasks();
         h.sensors.sample();
-        clock.elapse(const Duration(seconds: 1));
+        clock.elapse(const Duration(seconds: 5));
         expect(h.sensors.starts, 2);
         expect(
           h.states.last.vehicleInference!.window.recordedDuration.inSeconds,
-          1,
+          5,
         );
       });
     },
@@ -378,7 +396,7 @@ void main() {
     scenario((clock, h) {
       final prediction = Completer<(VehicleMode, double)>();
       h.classifier.predictionGate = prediction;
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       unawaited(h.orchestrator.stop());
       clock.flushMicrotasks();
       prediction.complete((VehicleMode.train, .9));
@@ -390,7 +408,7 @@ void main() {
       h.vehicle();
       clock.flushMicrotasks();
       h.sensors.sample();
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       expect(h.states.last.label, 'Car');
       expect(clock.periodicTimerCount, 1);
     });
@@ -398,13 +416,13 @@ void main() {
 
   test('prediction errors replace the old result and recover next tick', () {
     scenario((clock, h) {
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       h.classifier.failPredict = true;
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       expect(h.states.last.hasPrediction, isFalse);
-      expect(h.states.last.message, contains('retrying'));
+      expect(h.states.last.message, contains('Retrying'));
       h.classifier.failPredict = false;
-      clock.elapse(const Duration(seconds: 1));
+      clock.elapse(const Duration(seconds: 5));
       expect(h.states.last.hasPrediction, isTrue);
     });
   });
