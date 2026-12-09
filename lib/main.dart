@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_activity_recognition/flutter_activity_recognition.dart';
 
 import 'detection_orchestrator.dart';

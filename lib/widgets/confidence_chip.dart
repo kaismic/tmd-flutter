@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_activity_recognition/flutter_activity_recognition.dart';
 import 'package:tmd_prototype/models/transport_state.dart';
 
