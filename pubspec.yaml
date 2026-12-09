@@ -13,8 +13,8 @@ dependencies:
   flutter_activity_recognition: ^4.0.0
   flutter_onnxruntime: ^1.7.1
   cupertino_icons: ^1.0.8
+  material_ui: ^1.2.0
 
-  material_ui: any
 dev_dependencies:
   flutter_test:
     sdk: flutter
