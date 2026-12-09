@@ -13,7 +13,7 @@ window length (100/120/140 seconds) and seed (42/43/44). The default is
 Selecting a model during detection preserves the recordings already collected.
 
 - **V1:** the nine validated full-cohort exports from
-  `../transport-mode-benchmark/assets/benchmark`, originating from
+  the `transport-mode-benchmark` bundle, originating from
   `ml/sydney-tmd-v1/runs/sydney-20261007`. The original saved final model is
   100 seconds/seed 42; the benchmark reconstructed the other eight from saved
   winners without repeating tuning.
@@ -45,14 +45,41 @@ features. Labels must match exactly and probabilities must agree within
 `rtol=1e-5, atol=1e-6`. It writes `manifest.json` last, only after all 18
 models pass. Do not build from a partially generated bundle.
 
-From this app directory in PowerShell:
+Run the following in PowerShell from the `tmd-flutter` directory. The example
+assumes `transport-mode-benchmark` and `sydney-tmd-v2` are sibling checkouts.
+Set `$v1Bundle` and `$v2Run` to the actual artifact directories if yours are
+elsewhere. You need the generated V1 benchmark bundle (its manifest, models and
+fixtures) and the saved V2 run (its metadata, feature tables and evaluation
+outputs). Obtain those artifacts separately if all you have are the source
+checkouts. Keep the V2 run directory named `20261104T005620Z-3b08cd99`.
 
 ```powershell
+$appDirectory = (Get-Location).Path
+$reposDirectory = Split-Path -Parent $appDirectory
+$v2RunId = '20261104T005620Z-3b08cd99'
+$v1Bundle = Join-Path $reposDirectory 'transport-mode-benchmark/assets/benchmark'
+$v2Run = Join-Path $reposDirectory "sydney-tmd-v2/runs/$v2RunId"
+$bundleOutput = Join-Path $appDirectory 'assets/sydney'
+
+if (-not (Test-Path -LiteralPath (Join-Path $v1Bundle 'manifest.json') -PathType Leaf)) {
+    throw "V1 benchmark manifest missing from '$v1Bundle'. Set `$v1Bundle to the generated bundle directory."
+}
+if (-not (Test-Path -LiteralPath (Join-Path $v2Run 'identity.json') -PathType Leaf)) {
+    throw "V2 run identity missing from '$v2Run'. Set `$v2Run to the saved run directory."
+}
+if ((Split-Path -Leaf $v2Run) -cne $v2RunId) {
+    throw "Expected the V2 run directory to be named '$v2RunId'."
+}
+
 docker build -f tools/Dockerfile -t tmd-detector-export .
-$workspaceRoot = (Resolve-Path ../..).Path
-$bundleOutput = Join-Path (Get-Location).Path 'assets/sydney'
+if ($LASTEXITCODE -ne 0) { throw 'Exporter image build failed.' }
 New-Item -ItemType Directory -Force -Path $bundleOutput | Out-Null
-docker run --rm --mount "type=bind,source=$workspaceRoot,target=/workspace,readonly" --mount "type=bind,source=$bundleOutput,target=/output" tmd-detector-export --output /output
+docker run --rm `
+    --mount "type=bind,source=$v1Bundle,target=/inputs/v1,readonly" `
+    --mount "type=bind,source=$v2Run,target=/inputs/$v2RunId,readonly" `
+    --mount "type=bind,source=$bundleOutput,target=/output" `
+    tmd-detector-export --v1-bundle /inputs/v1 --v2-run "/inputs/$v2RunId" --output /output
+if ($LASTEXITCODE -ne 0) { throw 'Model export failed.' }
 flutter pub get
 flutter run
 ```
@@ -60,8 +87,9 @@ flutter run
 An existing original training image can be reused with
 `--build-arg BASE_IMAGE=sydney-tmd-v2-study:latest` in the build command. Otherwise
 the Dockerfile uses the pinned Python base and installs
-`tools/requirements.txt`. The CLI also accepts `--v1-bundle`, `--v2-run` and
-`--output` for relocated inputs/output.
+`tools/requirements.txt`. Rebuild `tmd-detector-export` if you previously built
+it from an older checkout. The image includes the exporter script, and the two
+input mounts supply the artifacts it reads.
 
 The manifest records model/fixture hashes, source run and selection hashes,
 training-session identities, winners, parity counts/errors and the actual
