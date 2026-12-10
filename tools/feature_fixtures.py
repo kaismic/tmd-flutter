@@ -1,7 +1,7 @@
 """Generate small synthetic NumPy reference cases for the Dart extractor."""
 from pathlib import Path
 import numpy as np
-from prepare_models import write
+from prepare_models import SENSORS, write
 
 
 def cases():
@@ -17,12 +17,12 @@ def cases():
             "magnetometer": [[0, 2, 0, 0], [0, 3, 0, 0]]}},
         {"name": "constant", "sensors": {
             s: [[i * 20, 3, 4, 0] for i in range(30)]
-            for s in ["accelerometer", "gyroscope", "magnetometer"]}},
+            for s in SENSORS}},
         {"name": "empty", "sensors": {}},
     ]
     for case in source:
         expected = []
-        for sensor in ["accelerometer", "gyroscope", "magnetometer"]:
+        for sensor in SENSORS:
             seen, magnitudes = set(), []
             for ts, *vector in case["sensors"].get(sensor, []):
                 if any(v is None or not np.isfinite(v) for v in vector) or ts in seen:
@@ -31,10 +31,9 @@ def cases():
                 magnitudes.append(np.linalg.norm(np.array(vector, dtype=np.float64)))
             if magnitudes:
                 values = np.asarray(magnitudes)
-                stats = [np.mean(values), np.std(values, ddof=0), np.ptp(values), np.min(values)]
-                expected.extend(stats if sensor != "magnetometer" else stats[1:])
+                expected.extend([np.mean(values), np.std(values, ddof=0), np.ptp(values), np.min(values)])
             else:
-                expected.extend([np.nan] * (3 if sensor == "magnetometer" else 4))
+                expected.extend([np.nan] * 4)
         case["features"] = [float(v) if np.isfinite(v) else None for v in np.asarray(expected, dtype=np.float32)]
     return source
 

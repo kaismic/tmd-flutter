@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:tmd_prototype/models/classification_model.dart';
 import 'package:tmd_prototype/models/transport_state.dart';
 import 'package:tmd_prototype/vehicle_classifier.dart';
 
@@ -11,6 +12,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('flutter_onnxruntime');
   final actions = <String>[];
+  final inputShapes = <List<int>>[];
   Completer<void>? gate;
   Completer<void>? entered;
   var failDecode = false;
@@ -18,6 +20,7 @@ void main() {
 
   setUp(() {
     actions.clear();
+    inputShapes.clear();
     gate = null;
     entered = null;
     failDecode = false;
@@ -27,11 +30,12 @@ void main() {
           switch (call.method) {
             case 'createOrtValue':
               expect(args['sourceType'], 'float32');
-              expect(args['shape'], [1, 11]);
+              final shape = (args['shape'] as List).cast<int>();
+              inputShapes.add(shape);
               return {
                 'valueId': 'input',
                 'dataType': 'float32',
-                'shape': [1, 11],
+                'shape': shape,
               };
             case 'runInference':
               actions.add('run');
@@ -80,6 +84,31 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
   });
+
+  test(
+    'native input shape follows the model when switching to a different width',
+    () async {
+      final catalogue = ModelCatalogue.fromJson(
+        modelManifest([
+          modelEntry('three', 100, features: threeFeatureNames),
+          modelEntry('full', 100, features: fullFeatureNames),
+        ], 100),
+      );
+      final small = catalogue.defaultModel;
+      final full = catalogue.models.last;
+      await expectLater(classifier.predict(small, [1, 2]), throwsArgumentError);
+      expect(inputShapes, isEmpty);
+      expect(await classifier.predict(small, [1, 2, 3]), (VehicleMode.car, .8));
+      expect(await classifier.predict(full, List.filled(12, 1)), (
+        VehicleMode.car,
+        .8,
+      ));
+      expect(inputShapes, [
+        [1, 3],
+        [1, 12],
+      ]);
+    },
+  );
 
   test(
     'native queue waits for prediction and tensor release before changing or closing sessions',

@@ -3,20 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 
-/// Ordered, unscaled float32 input contract for Sydney V2.
-const sydneyFeatureNames = [
-  'accelerometer#mean',
-  'accelerometer#standard_deviation',
-  'accelerometer#range',
-  'accelerometer#minimum',
-  'gyroscope#mean',
-  'gyroscope#standard_deviation',
-  'gyroscope#range',
-  'gyroscope#minimum',
-  'magnetometer#standard_deviation',
-  'magnetometer#range',
-  'magnetometer#minimum',
-];
+import '../feature_extractor.dart';
 
 const vehicleModelLabels = ['bus', 'car', 'train'];
 const modelInputName = 'features';
@@ -31,6 +18,7 @@ class ClassificationModel {
     required this.windowSeconds,
     required this.asset,
     required this.fixtureAsset,
+    required this.featureNames,
   });
 
   final String id;
@@ -39,8 +27,8 @@ class ClassificationModel {
   final int windowSeconds;
   final String asset;
   final String fixtureAsset;
+  final List<String> featureNames;
   Duration get windowDuration => Duration(seconds: windowSeconds);
-  List<String> get featureNames => sydneyFeatureNames;
   List<String> get labels => vehicleModelLabels;
 }
 
@@ -110,7 +98,7 @@ class ModelCatalogue {
           entry['fixture_asset'] != fixture) {
         throw FormatException('Invalid model metadata for $id');
       }
-      _checkContract(entry, id);
+      final featureNames = _checkContract(entry, id);
       models.add(
         ClassificationModel._(
           id: id,
@@ -119,6 +107,7 @@ class ModelCatalogue {
           windowSeconds: window,
           asset: '$_directory/$asset',
           fixtureAsset: '$_directory/$fixture',
+          featureNames: featureNames,
         ),
       );
       if (window > maximumWindow) maximumWindow = window;
@@ -132,24 +121,26 @@ class ModelCatalogue {
     );
   }
 
-  static void _checkContract(Map entry, String id) {
+  static List<String> _checkContract(Map entry, String id) {
     final features = entry['ordered_features'];
     final labels = entry['labels'];
     final input = entry['input'];
     final outputs = entry['outputs'];
     if (features is! List ||
-        !listEquals(features, sydneyFeatureNames) ||
+        features.any((name) => name is! String) ||
+        !FeatureExtractor.supports(features.cast<String>()) ||
         labels is! List ||
         !listEquals(labels, vehicleModelLabels) ||
         input is! Map ||
         input['name'] != modelInputName ||
         input['dtype'] != 'float32' ||
         input['shape'] is! List ||
-        !listEquals(input['shape'] as List, [1, sydneyFeatureNames.length]) ||
+        !listEquals(input['shape'] as List, [1, features.length]) ||
         outputs is! Map ||
         outputs['label'] != modelLabelOutput ||
         outputs['probabilities'] != modelProbabilitiesOutput) {
       throw FormatException('Model contract mismatch for $id');
     }
+    return List<String>.unmodifiable(features.cast<String>());
   }
 }

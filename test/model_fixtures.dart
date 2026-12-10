@@ -1,18 +1,49 @@
 import 'package:tmd_prototype/models/classification_model.dart';
 
-Map<String, Object> modelEntry(String id, int window, {String? sourceRun}) => {
+const sydneyFeatureNames = [
+  'accelerometer#mean',
+  'accelerometer#standard_deviation',
+  'accelerometer#range',
+  'accelerometer#minimum',
+  'gyroscope#mean',
+  'gyroscope#standard_deviation',
+  'gyroscope#range',
+  'gyroscope#minimum',
+  'magnetometer#standard_deviation',
+  'magnetometer#range',
+  'magnetometer#minimum',
+];
+
+final fullFeatureNames = [
+  ...sydneyFeatureNames.take(8),
+  'magnetometer#mean',
+  ...sydneyFeatureNames.skip(8),
+];
+
+const threeFeatureNames = [
+  'gyroscope#range',
+  'magnetometer#mean',
+  'accelerometer#minimum',
+];
+
+Map<String, Object> modelEntry(
+  String id,
+  int window, {
+  String? sourceRun,
+  List<String> features = sydneyFeatureNames,
+}) => {
   'id': id,
   'name': 'Test model $id',
   'window_seconds': window,
   if (sourceRun != null) 'source_run': sourceRun else 'source_file': '$id.onnx',
   'asset': 'models/$id.onnx',
   'fixture_asset': 'fixtures/$id.json',
-  'ordered_features': sydneyFeatureNames,
+  'ordered_features': features,
   'labels': vehicleModelLabels,
   'input': {
     'name': modelInputName,
     'dtype': 'float32',
-    'shape': [1, sydneyFeatureNames.length],
+    'shape': [1, features.length],
   },
   'outputs': {
     'label': modelLabelOutput,

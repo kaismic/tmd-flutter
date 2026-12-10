@@ -30,11 +30,11 @@ RUNS_DIR = APP.parent / "sydney-tmd-v2/runs"
 RUN_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 # Duration uses microseconds, including on Flutter's JavaScript target.
 MAX_WINDOW_SECONDS = (2**53 - 1) // 1_000_000
-FEATURES = [f"{sensor}#{stat}" for sensor in ["accelerometer", "gyroscope", "magnetometer"]
-            for stat in (["mean", "standard_deviation", "range", "minimum"]
-                         if sensor != "magnetometer" else ["standard_deviation", "range", "minimum"])]
+SENSORS = ("accelerometer", "gyroscope", "magnetometer")
+FEATURES = [f"{sensor}#{stat}" for sensor in SENSORS
+            for stat in ("mean", "standard_deviation", "range", "minimum")]
 LABELS = ["bus", "car", "train"]
-INPUT = {"name": "features", "dtype": "float32", "shape": [1, len(FEATURES)]}
+INPUT_NAME = "features"
 OUTPUTS = {"label": "label", "probabilities": "probabilities"}
 NUMERICAL = ["numpy", "pandas", "scikit-learn", "xgboost", "joblib", "scipy", "pyarrow"]
 RTOL, ATOL = 1e-5, 1e-6
@@ -78,6 +78,16 @@ def session(model_bytes):
     return ort.InferenceSession(model_bytes, options, providers=["CPUExecutionProvider"])
 
 
+def validate_features(names):
+    if (not isinstance(names, list) or not len(SENSORS) <= len(names) <= len(FEATURES)
+            or any(not isinstance(name, str) or name not in FEATURES for name in names)
+            or len(set(names)) != len(names)
+            or {name.partition("#")[0] for name in names} != set(SENSORS)):
+        raise ValueError("Expected 3–12 distinct ordered features with at least one per sensor "
+                         "(accelerometer, gyroscope, magnetometer)")
+    return names
+
+
 def export_pipeline(pipeline):
     # Adapted from transport-mode-benchmark/tools/prepare.py. Explicitly include
     # fitted imputation and indicators: skl2onnx otherwise omits add_indicator.
@@ -96,8 +106,8 @@ def export_pipeline(pipeline):
         onnx.numpy_helper.from_array(kept, "detector_kept"),
         onnx.numpy_helper.from_array(imputer.statistics_[kept].astype(np.float32), "detector_medians")]
     nodes = [
-        helper.make_node("IsNaN", ["features"], ["detector_missing"]),
-        helper.make_node("Gather", ["features", "detector_kept"], ["detector_values"], axis=1),
+        helper.make_node("IsNaN", [INPUT_NAME], ["detector_missing"]),
+        helper.make_node("Gather", [INPUT_NAME, "detector_kept"], ["detector_values"], axis=1),
         helper.make_node("Gather", ["detector_missing", "detector_kept"], ["detector_kept_missing"], axis=1),
         helper.make_node("Where", ["detector_kept_missing", "detector_medians", "detector_values"], ["detector_imputed"])]
     if len(indicators):
@@ -112,22 +122,29 @@ def export_pipeline(pipeline):
     del graph.graph.node[:]
     graph.graph.node.extend([*nodes, *existing])
     del graph.graph.input[:]
-    graph.graph.input.append(helper.make_tensor_value_info("features", tensor.FLOAT, [None, len(FEATURES)]))
+    graph.graph.input.append(helper.make_tensor_value_info(
+        INPUT_NAME, tensor.FLOAT, [None, imputer.n_features_in_]))
     graph.graph.initializer.extend(initializers)
     graph.ir_version = min(graph.ir_version, 10)
     onnx.checker.check_model(graph)
     return graph.SerializeToString()
 
 
-def parity_inputs(frame):
-    values = frame[FEATURES].to_numpy(dtype=np.float32)
-    return np.concatenate([values, missing_inputs(values[0])])
+def parity_inputs(frame, features):
+    values = frame[features].to_numpy(dtype=np.float32)
+    return np.concatenate([values, missing_inputs(values[0], features)])
 
 
-def missing_inputs(vector):
-    missing = np.repeat(vector[None, :], len(FEATURES) + 1, axis=0)
-    for index in range(len(FEATURES)):
-        missing[index, index] = np.nan
+def missing_inputs(vector, features):
+    width = len(features)
+    sensor_columns = [[i for i, name in enumerate(features) if name.startswith(f"{sensor}#")]
+                      for sensor in SENSORS]
+    groups = [indices for indices in sensor_columns if len(indices) > 1]
+    missing = np.repeat(vector[None, :], width + len(groups) + 1, axis=0)
+    indices = np.arange(width)
+    missing[indices, indices] = np.nan
+    for row, columns in enumerate(groups, start=width):
+        missing[row, columns] = np.nan
     missing[-1] = np.nan
     return missing
 
@@ -139,10 +156,10 @@ def assert_predictions(actual_labels, actual_probs, expected_labels, expected_pr
 
 
 def verify(pipeline, model_bytes, values):
-    frame = pd.DataFrame(values, columns=FEATURES)
+    frame = pd.DataFrame(values, columns=pipeline.feature_names_in_)
     labels, probabilities = pipeline.predict(frame), pipeline.predict_proba(frame)
     actual_labels, actual_probs = session(model_bytes).run(
-        list(OUTPUTS.values()), {INPUT["name"]: values})
+        list(OUTPUTS.values()), {INPUT_NAME: values})
     error = assert_predictions(actual_labels, actual_probs, labels, probabilities)
     return labels, probabilities, error
 
@@ -154,7 +171,7 @@ def rows(values, labels, probabilities):
 
 
 def small_fixture(source):
-    # Exercise each class and every individual/all-missing feature case on device.
+    # Exercise each class and each missing-input probe on device.
     selected = []
     for label in range(len(LABELS)):
         match = next((r for r in source if r["label"] == label), None)
@@ -164,12 +181,13 @@ def small_fixture(source):
     return selected
 
 
-def descriptor(model_id, name, window):
+def descriptor(model_id, name, window, features):
     return {"id": model_id, "name": name, "window_seconds": window,
             "asset": f"models/{model_id}.onnx",
             "fixture_asset": f"fixtures/{model_id}.json",
-            "ordered_features": FEATURES, "labels": LABELS,
-            "input": INPUT, "outputs": OUTPUTS}
+            "ordered_features": features, "labels": LABELS,
+            "input": {"name": INPUT_NAME, "dtype": "float32", "shape": [1, len(features)]},
+            "outputs": OUTPUTS}
 
 
 def save_model(output, model, model_bytes, fixture):
@@ -229,9 +247,10 @@ def reconstruct_v2(run, output):
     if digest(identity) != prepared["identity"]:
         raise ValueError("Prepared run identity mismatch")
     config = identity["configuration"]
-    if (config["feature_names"] != FEATURES or config["labels"] != dict(zip(LABELS, range(len(LABELS))))
+    if (config["labels"] != dict(zip(LABELS, range(len(LABELS))))
             or config["evaluation_strategy"] != "session_train_test_split"):
-        raise ValueError("Expected a Sydney V2 session-split run with the app's feature and label contract")
+        raise ValueError("Expected a Sydney V2 session-split run with the app's label contract")
+    features = validate_features(config.get("feature_names"))
     windows = configured_numbers(config, "windows_seconds", 1)
     if not all(map(valid_window, windows)):
         raise ValueError("Run window length exceeds Flutter's supported duration")
@@ -278,7 +297,7 @@ def reconstruct_v2(run, output):
             if family not in config["model_families"] or set(train.label) != set(range(len(LABELS))):
                 raise ValueError(f"Invalid winning family or training classes for {bundle}, {window}s")
             pipeline = make_pipeline(winner, seed, identity["threads"])
-            pipeline.fit(train[FEATURES], train.label,
+            pipeline.fit(train[features], train.label,
                          model__sample_weight=compute_sample_weight("balanced", train.label))
             expected = saved[(saved["window"] == window) & (saved["result"] == str(window))]
             keys = ["session_id", "window_start_ms", "window_end_ms"]
@@ -287,14 +306,14 @@ def reconstruct_v2(run, output):
             if aligned.empty or len(aligned) != len(expected) or aligned.prediction.isna().any():
                 raise ValueError("Held-out prediction alignment differs")
             heldout_error = assert_predictions(
-                pipeline.predict(aligned[FEATURES]), pipeline.predict_proba(aligned[FEATURES]),
+                pipeline.predict(aligned[features]), pipeline.predict_proba(aligned[features]),
                 aligned.prediction.to_numpy(), aligned[["probability_0", "probability_1", "probability_2"]].to_numpy())
             model_bytes = export_pipeline(pipeline)
-            values = parity_inputs(frame)
+            values = parity_inputs(frame, features)
             labels, probabilities, error = verify(pipeline, model_bytes, values)
             family_name = {"xgboost": "XGBoost", "random_forest": "Random forest"}[family]
             model = descriptor(f"sydney-v2-{run.name}-w{window}-s{seed}",
-                               f"{family_name} · {window}s · seed {seed}", window)
+                               f"{family_name} · {window}s · seed {seed}", window, features)
             model.update(version=2, family=family, seed=seed, source_run=run.name,
                 source_prepared_sha256=prepared_sha,
                 source_selection_sha256=sha(directory / "selection.json"),
@@ -319,25 +338,31 @@ def import_onnx(source, output):
     path, window = source.path, source.window_seconds
     if path.suffix.lower() != ".onnx" or not valid_window(window):
         raise ValueError("Expected a .onnx file and a supported window length in seconds")
+    sidecar = path.with_name(f"{path.name}.json")
+    try:
+        metadata = read(sidecar)
+        features = validate_features(metadata.get("ordered_features") if isinstance(metadata, dict) else None)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Invalid model metadata sidecar {sidecar}: {error}") from error
     model_bytes = path.read_bytes()
     onnx.checker.check_model(model_bytes)
     runtime = session(model_bytes)
     inputs = runtime.get_inputs()
     outputs = {tensor.name: tensor for tensor in runtime.get_outputs()}
-    if (len(inputs) != 1 or inputs[0].name != INPUT["name"]
-            or not check_tensor(inputs[0], "tensor(float)", INPUT["shape"])):
-        raise ValueError("Expected ONNX input features as float32 [batch, 11]")
+    if (len(inputs) != 1 or inputs[0].name != INPUT_NAME
+            or not check_tensor(inputs[0], "tensor(float)", [1, len(features)])):
+        raise ValueError(f"Expected ONNX input features as float32 [batch, {len(features)}]")
     if (set(outputs) != set(OUTPUTS.values())
             or not check_tensor(outputs["label"], "tensor(int64)", [1])
             or not check_tensor(outputs["probabilities"], "tensor(float)", [1, len(LABELS)])):
         raise ValueError("Expected ONNX outputs label as int64 [batch] and probabilities as float32 [batch, 3]")
     # Match the app's batch size. ONNX files may declare a fixed batch of one.
-    complete = np.array([[9.8, .4, 1.6, 8.9, .1, .05, .3, .01, 2., 10., 35.]],
-                        dtype=np.float32)
-    values = np.concatenate([complete, missing_inputs(complete[0])])
+    example = dict(zip(FEATURES, [9.8, .4, 1.6, 8.9, .1, .05, .3, .01, 40., 2., 10., 35.]))
+    complete = np.array([example[name] for name in features], dtype=np.float32)
+    values = np.concatenate([complete[None, :], missing_inputs(complete, features)])
     labels, probabilities = [], []
     for index, vector in enumerate(values):
-        label, probs = runtime.run(list(OUTPUTS.values()), {INPUT["name"]: vector[None, :]})
+        label, probs = runtime.run(list(OUTPUTS.values()), {INPUT_NAME: vector[None, :]})
         if (label.shape != (1,) or not 0 <= label[0] < len(LABELS)
                 or probs.shape != (1, len(LABELS)) or not np.isfinite(probs).all()
                 or not ((0 <= probs) & (probs <= 1)).all()
@@ -347,7 +372,7 @@ def import_onnx(source, output):
         probabilities.append(probs[0])
     stem = re.sub(r"[^a-z0-9]+", "-", path.stem.lower()).strip("-")[:48] or "model"
     content_hash = hashlib.sha256(model_bytes).hexdigest()[:16]
-    model = descriptor(f"onnx-{stem}-w{window}-{content_hash}", f"{path.stem} · {window}s", window)
+    model = descriptor(f"onnx-{stem}-w{window}-{content_hash}", f"{path.stem} · {window}s", window, features)
     model.update(source_file=path.name, verification="smoke")
     return save_model(output, model, model_bytes, rows(values, labels, probabilities))
 
@@ -443,7 +468,8 @@ def parse_args(argv=None):
     parser.add_argument("--v2-run", action=AddSource, dest="sources", metavar="PATH",
                         help="path to a completed Sydney V2 run directory (repeatable)")
     parser.add_argument("--model", action=AddSource, dest="sources", nargs=2,
-                        metavar=("PATH", "WINDOW_SECONDS"), help="compatible standalone ONNX file (repeatable)")
+                        metavar=("PATH", "WINDOW_SECONDS"),
+                        help="standalone ONNX file with a PATH.json feature sidecar (repeatable)")
     parser.add_argument("--runs-dir", type=Path, default=RUNS_DIR, help="directory containing saved runs")
     parser.add_argument("--output", type=Path, default=APP / "assets/sydney")
     args = parser.parse_args(argv)

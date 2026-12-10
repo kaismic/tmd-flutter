@@ -35,14 +35,27 @@ void main() {
             ),
         ];
       }
-      final actual = FeatureExtractor.extract(input);
       final expected = fixture['features'] as List;
-      expect(actual.length, 11);
-      for (var i = 0; i < actual.length; i++) {
-        if (expected[i] == null) {
-          expect(actual[i].isNaN, isTrue);
-        } else {
-          expect(actual[i], closeTo((expected[i] as num).toDouble(), 1e-6));
+      for (final names in [
+        fullFeatureNames,
+        sydneyFeatureNames,
+        sydneyFeatureNames.reversed.toList(),
+        threeFeatureNames,
+      ]) {
+        final actual = FeatureExtractor.extract(input, names);
+        expect(actual.length, names.length);
+        for (var i = 0; i < actual.length; i++) {
+          final reference =
+              expected[fullFeatureNames.indexOf(names[i])] as num?;
+          if (reference == null) {
+            expect(actual[i].isNaN, isTrue, reason: names[i]);
+          } else {
+            expect(
+              actual[i],
+              closeTo(reference.toDouble(), 1e-6),
+              reason: names[i],
+            );
+          }
         }
       }
     });

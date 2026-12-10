@@ -12,10 +12,12 @@ filenames. It starts with the first source supplied during preparation. Within a
 run, models are ordered by window length and then seed. Selection lasts for the
 current app session, and switching during detection preserves collected readings.
 
-The models use 11 float32 magnitude features, ordered as accelerometer and
-gyroscope mean/population standard deviation/range/minimum, then magnetometer
-population standard deviation/range/minimum. The accelerometer uses m/s²,
-the gyroscope uses rad/s, and the magnetometer uses µT.
+Each model uses 3–12 float32 magnitude features in its own training order.
+Include at least one feature per sensor. The supported statistics are mean,
+population standard deviation, range, and minimum. The accelerometer uses m/s²,
+the gyroscope uses rad/s, and the magnetometer uses µT. Flutter reads each
+model's `ordered_features` and input shape from the generated
+`assets/sydney/manifest.json` at startup.
 GPS collection and its dependency/permission declarations have been removed.
 
 ## Prepare the model assets
@@ -23,7 +25,7 @@ GPS collection and its dependency/permission declarations have been removed.
 Prepare the bundle before building the app or running the Android model
 integration test. The generated manifest, models and fixtures are ignored by
 Git. Each successful preparation replaces the previous bundle and removes stale
-generated models and fixtures. Regenerate bundles from earlier versions.
+generated models and fixtures.
 
 ### Reconstruct models from Sydney V2 runs
 
@@ -32,8 +34,10 @@ and label contract above. Preparation exports each saved window and seed winner
 from XGBoost or random forest. It refits with the saved training sessions,
 median imputation, missing indicators and balanced class weights. The exporter
 checks source hashes, saved held-out predictions, and ONNX/Python parity
-including individual and all-missing features. Labels must match exactly and
-probabilities must agree within `rtol=1e-5, atol=1e-6`. You need the saved run
+including individual missing features, missing sensors, and all-missing input.
+Preparation reads the run's training order from `feature_names` in its saved
+configuration. Labels must match exactly and probabilities must agree within
+`rtol=1e-5, atol=1e-6`. You need the saved run
 metadata, feature tables and evaluation artifacts. The checked-out training
 source and raw recordings alone do not contain these artifacts.
 
@@ -73,13 +77,26 @@ in their matching environments and import their ONNX files into one bundle.
 
 ### Bundle a standalone ONNX file
 
-Supply the model and its training window length in seconds. A compatible ONNX
-graph includes any required preprocessing and accepts `features` as a
-`float32` tensor of shape `[1, 11]` using the feature order and units above.
+Supply the model and its training window length in seconds. For `detector.onnx`,
+place `detector.onnx.json` in the same directory with the exact training order.
+For example, a three-feature model might use this sidecar.
+
+```json
+{
+  "ordered_features": ["gyroscope#range", "magnetometer#mean", "accelerometer#minimum"]
+}
+```
+
+The sidecar is required for every standalone input, including legacy
+11-feature models. When rebundling an ONNX file exported from a saved run, copy
+`ordered_features` from its generated manifest entry into the sidecar. A
+compatible ONNX graph includes any required preprocessing and accepts
+`features` as a `float32` tensor of shape `[1, N]`, where `N` is the length of
+the ordered list. Use the units above.
 It must output `label` as an `int64` tensor of shape `[1]` and
 `probabilities` as a `float32` tensor of shape `[1, 3]` in bus, car, train
-order. A dynamic batch axis that accepts one row also works. Supply the window,
-feature semantics and class order based on how the model was trained. Preparation
+order. A dynamic batch axis that accepts one row also works. Use the training
+window and class order when exporting the model. Preparation
 checks the graph and runs complete and missing-feature smoke probes using the
 same ONNX Runtime version as the app's native plugin.
 

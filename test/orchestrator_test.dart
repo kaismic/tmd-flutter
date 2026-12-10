@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_activity_recognition/flutter_activity_recognition.dart';
+import 'package:tmd_prototype/models/classification_model.dart';
 import 'package:tmd_prototype/models/inference_mode.dart';
 import 'package:tmd_prototype/models/transport_state.dart';
 
@@ -86,22 +87,31 @@ void main() {
 
   test('always ONNX reuses recordings when classification model changes', () {
     fakeAsync((clock) {
+      final catalogue = ModelCatalogue.fromJson(
+        modelManifest([
+          modelEntry('legacy', 100),
+          modelEntry('three', 140, features: threeFeatureNames),
+        ], 140),
+      );
       final h = Harness(
         () => clock.elapsed,
         inferenceMode: InferenceMode.alwaysOnnx,
+        catalogue: catalogue,
       );
       unawaited(h.orchestrator.start());
       clock.flushMicrotasks();
       h.sensors.sample();
       clock.elapse(const Duration(seconds: 5));
-      h.orchestrator.setSelectedModel(testCatalogue.models.last);
+      expect(h.states.last.vehicleInference!.window.features.length, 11);
+      h.orchestrator.setSelectedModel(catalogue.models.last);
       clock.flushMicrotasks();
       clock.elapse(const Duration(seconds: 5));
       expect(h.sensors.starts, 1);
       expect(
         h.states.last.vehicleInference!.window.model.id,
-        testCatalogue.models.last.id,
+        catalogue.models.last.id,
       );
+      expect(h.states.last.vehicleInference!.window.features, [0, 5, 5]);
       expect(
         h.states.last.vehicleInference!.window.recordedDuration.inSeconds,
         10,

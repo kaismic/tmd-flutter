@@ -15,21 +15,27 @@ sys.path.insert(0, str(APP / "tools"))
 import prepare_models as prep
 from feature_fixtures import cases
 
+LEGACY_FEATURES = [name for name in prep.FEATURES if name != "magnetometer#mean"]
+THREE_FEATURES = ["gyroscope#range", "magnetometer#mean", "accelerometer#minimum"]
+
 
 def test_export_preserves_missing_indicators_and_dropped_columns():
     rng = np.random.default_rng(42)
-    values = rng.normal(size=(90, 11)).astype(np.float32)
+    features = prep.FEATURES[::-1]
+    values = rng.normal(size=(90, len(features))).astype(np.float32)
     values[::3, 1] = np.nan
     values[:, 2] = np.nan
     labels = np.arange(90) % 3
-    frame = pd.DataFrame(values, columns=prep.FEATURES)
+    frame = pd.DataFrame(values, columns=features)
     pipeline = Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
                          ("model", XGBClassifier(n_estimators=5, max_depth=2,
                              objective="multi:softprob", n_jobs=1, random_state=42))])
     pipeline.fit(frame, labels)
-    inputs = prep.parity_inputs(frame)
-    actual_labels, _, error = prep.verify(pipeline, prep.export_pipeline(pipeline), inputs)
-    assert len(actual_labels) == 102
+    inputs = prep.parity_inputs(frame, features)
+    model = prep.export_pipeline(pipeline)
+    assert prep.session(model).get_inputs()[0].shape[1] == 12
+    actual_labels, _, error = prep.verify(pipeline, model, inputs)
+    assert len(actual_labels) == 106
     assert error < 1e-6
 
 
@@ -57,20 +63,22 @@ def assert_bundle_fixtures(output, manifest):
     for model in manifest["models"]:
         prep.verify_files(output, {model["asset"]: model["sha256"],
                                   model["fixture_asset"]: model["fixture_sha256"]})
-        assert model["ordered_features"] == prep.FEATURES
         assert model["labels"] == prep.LABELS
+        features = model["ordered_features"]
+        assert model["input"]["shape"] == [1, len(features)]
         fixture = prep.read(output / model["fixture_asset"])["rows"]
         assert any(all(v is None for v in row["input"]) for row in fixture)
         runtime = prep.session((output / model["asset"]).read_bytes())
+        assert runtime.get_inputs()[0].shape[1] == len(features)
         for row in fixture:
             values = np.array([row["input"]], dtype=np.float32)
             labels, probabilities = runtime.run(None, {"features": values})
             prep.assert_predictions(labels, probabilities, [row["label"]], [row["probabilities"]])
 
 
-def make_run(directory, windows, seeds):
+def make_run(directory, windows, seeds, features=LEGACY_FEATURES):
     config = {
-        "windows_seconds": windows, "seeds": seeds, "feature_names": prep.FEATURES,
+        "windows_seconds": windows, "seeds": seeds, "feature_names": features,
         "labels": dict(zip(prep.LABELS, range(3))), "model_families": ["xgboost", "random_forest"],
         "evaluation_strategy": "session_train_test_split",
     }
@@ -81,9 +89,9 @@ def make_run(directory, windows, seeds):
     outer, bundles = [], []
     rng = np.random.default_rng(10)
     labels = np.arange(72) % 3
-    values = rng.normal(size=(72, len(prep.FEATURES))).astype(np.float32) + labels[:, None]
+    values = rng.normal(size=(72, len(features))).astype(np.float32) + labels[:, None]
     values[::5, 1] = np.nan
-    frame = pd.DataFrame(values, columns=prep.FEATURES)
+    frame = pd.DataFrame(values, columns=features)
     frame = frame.assign(session_id=np.repeat(["a", "b", "c", "d"], 18),
                          window_start_ms=np.arange(72) * 2000, label=labels)
     for window in windows:
@@ -110,13 +118,13 @@ def make_run(directory, windows, seeds):
                     objective="multi:softprob", eval_metric="mlogloss", tree_method="hist", device="cpu")
             pipeline = Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
                                  ("model", classifier)])
-            pipeline.fit(train[prep.FEATURES], train.label,
+            pipeline.fit(train[features], train.label,
                          model__sample_weight=compute_sample_weight("balanced", train.label))
             winners[str(window)] = {"params": {"family": family, **params}}
-            probs = pipeline.predict_proba(test[prep.FEATURES])
+            probs = pipeline.predict_proba(test[features])
             predictions.append(test[["session_id", "window_start_ms"]].assign(
                 window_end_ms=test.window_start_ms + window * 1000, window=window, result=str(window),
-                prediction=pipeline.predict(test[prep.FEATURES]),
+                prediction=pipeline.predict(test[features]),
                 **{f"probability_{i}": probs[:, i] for i in range(3)}))
         prep.write(fold / "selection.json", {"seed": seed, "fold": "session-split", "winners": winners})
         pd.concat(predictions).to_parquet(fold / "predictions.parquet")
@@ -131,8 +139,11 @@ def make_run(directory, windows, seeds):
     return directory
 
 
-def make_onnx(path, input_name="features", width=11, nan_probabilities=False):
+def make_onnx(path, input_name="features", width=None, nan_probabilities=False,
+              ordered_features=LEGACY_FEATURES):
     helper, tensor = onnx.helper, onnx.TensorProto
+    if width is None:
+        width = len(ordered_features)
     features = helper.make_tensor_value_info(input_name, tensor.FLOAT, [1, width])
     label = helper.make_tensor_value_info("label", tensor.INT64, [1])
     probabilities = helper.make_tensor_value_info("probabilities", tensor.FLOAT, [1, 3])
@@ -149,6 +160,7 @@ def make_onnx(path, input_name="features", width=11, nan_probabilities=False):
     graph = helper.make_graph(nodes, "model", [features], [label, probabilities], constants)
     model = helper.make_model(graph, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
     path.write_bytes(model.SerializeToString())
+    prep.write(path.with_name(f"{path.name}.json"), {"ordered_features": ordered_features})
     return path
 
 
@@ -170,8 +182,9 @@ def test_ordered_run_and_file_sources(tmp_path):
 def test_reconstruct_runs_and_publish_mixed_and_smaller_bundles(monkeypatch, tmp_path):
     monkeypatch.setattr(prep.platform, "system", lambda: "Linux")
     first = make_run(tmp_path / "20261201T000000Z-12345678", [90, 30], [13, 3])
-    second = make_run(tmp_path / "20261202T000000Z-abcd1234", [30], [3])
-    standalone = prep.ModelFile(make_onnx(tmp_path / "custom.onnx"), 180)
+    second = make_run(tmp_path / "20261202T000000Z-abcd1234", [30], [3], THREE_FEATURES)
+    full_features = prep.FEATURES[::-1]
+    standalone = prep.ModelFile(make_onnx(tmp_path / "custom.onnx", ordered_features=full_features), 180)
     output = tmp_path / "assets"
 
     prep.prepare([first], output)
@@ -194,6 +207,12 @@ def test_reconstruct_runs_and_publish_mixed_and_smaller_bundles(monkeypatch, tmp
     assert manifest["maximum_window_seconds"] == 180
     assert manifest["models"][1]["verification"] == "smoke"
     assert manifest["models"][1]["source_file"] == standalone.path.name
+    assert [model["ordered_features"] for model in manifest["models"]] == [
+        THREE_FEATURES, full_features, *([LEGACY_FEATURES] * 4),
+    ]
+    fixture = prep.read(output / manifest["models"][1]["fixture_asset"])["rows"]
+    assert fixture[0]["input"][:4] == [35., 10., 2., 40.]
+    assert any(row["input"][:4] == [None] * 4 and row["input"][4] is not None for row in fixture)
     assert_bundle_fixtures(output, manifest)
 
     before = {path: path.read_bytes() for path in output.rglob("*") if path.is_file()}
@@ -221,6 +240,23 @@ def test_invalid_onnx_contract_or_predictions(tmp_path, options, message):
     assert not (output / "manifest.json").exists()
 
 
+@pytest.mark.parametrize("features", [
+    None,
+    [*THREE_FEATURES, THREE_FEATURES[0]],
+    [*THREE_FEATURES, "magnetometer#median"],
+    ["accelerometer#mean", "accelerometer#range", "magnetometer#mean"],
+])
+def test_requires_sidecar_with_supported_features_for_all_sensors(tmp_path, features):
+    model = make_onnx(tmp_path / "bad.onnx")
+    sidecar = model.with_name(f"{model.name}.json")
+    if features is None:
+        sidecar.unlink()
+    else:
+        prep.write(sidecar, {"ordered_features": features})
+    with pytest.raises(ValueError, match="metadata sidecar.*bad.onnx.json"):
+        prep.prepare([prep.ModelFile(model, 20)], tmp_path / "assets")
+
+
 def test_run_errors_include_source_and_reason(monkeypatch, tmp_path):
     monkeypatch.setattr(prep.platform, "system", lambda: "Linux")
     run = tmp_path / "20261201T000000Z-12345678"
@@ -246,5 +282,5 @@ def test_run_errors_include_source_and_reason(monkeypatch, tmp_path):
     prepared["identity"] = prep.digest(identity)
     prep.write(run / "identity.json", identity)
     prep.write(run / "prepared.json", prepared)
-    with pytest.raises(ValueError, match=f"{run.name}.*feature and label contract"):
+    with pytest.raises(ValueError, match=f"{run.name}.*label contract"):
         prep.prepare([run], output)

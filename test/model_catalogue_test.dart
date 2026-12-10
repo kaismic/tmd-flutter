@@ -37,7 +37,12 @@ class TestModelAssets extends CachingAssetBundle {
 void main() {
   final entries = [
     modelEntry('long', 180),
-    modelEntry('short', 25, sourceRun: 'run-short'),
+    modelEntry(
+      'short',
+      25,
+      sourceRun: 'run-short',
+      features: threeFeatureNames,
+    ),
   ];
   final manifest = modelManifest(entries, 180);
   final files = [
@@ -52,6 +57,12 @@ void main() {
       final catalogue = ModelCatalogue.fromJson(manifest);
       expect(catalogue.defaultModel.id, 'long');
       expect(catalogue.defaultModel.source, 'long.onnx');
+      expect(catalogue.defaultModel.featureNames, sydneyFeatureNames);
+      expect(catalogue.models.last.featureNames, threeFeatureNames);
+      expect(
+        () => catalogue.models.last.featureNames.clear(),
+        throwsUnsupportedError,
+      );
       expect(catalogue.maximumDuration, const Duration(seconds: 180));
       expect(() => catalogue.models.clear(), throwsUnsupportedError);
       final buffer = SensorBuffer(retention: catalogue.maximumDuration);
@@ -83,6 +94,27 @@ void main() {
           ...entry,
           'ordered_features': ['wrong'],
         },
+      ], 180),
+      modelManifest([
+        modelEntry(
+          'duplicate',
+          180,
+          features: [...threeFeatureNames, threeFeatureNames.first],
+        ),
+      ], 180),
+      modelManifest([
+        modelEntry(
+          'missing-sensor',
+          180,
+          features: [
+            'accelerometer#mean',
+            'accelerometer#range',
+            'magnetometer#mean',
+          ],
+        ),
+      ], 180),
+      modelManifest([
+        {...entry, 'ordered_features': threeFeatureNames},
       ], 180),
       modelManifest([
         {

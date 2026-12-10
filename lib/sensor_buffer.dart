@@ -64,7 +64,7 @@ class SensorBuffer {
       model: model,
       capturedAt: now,
       recordedDuration: now < model.windowDuration ? now : model.windowDuration,
-      features: FeatureExtractor.extract(window),
+      features: FeatureExtractor.extract(window, model.featureNames),
       coverageIssues: issues,
     );
   }
