@@ -15,15 +15,6 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline
-from sklearn.utils.class_weight import compute_sample_weight
-from xgboost import XGBClassifier
-from skl2onnx import convert_sklearn, update_registered_converter
-from skl2onnx.common.data_types import FloatTensorType
-from skl2onnx.common.shape_calculator import calculate_linear_classifier_output_shapes
-from onnxmltools.convert.xgboost.operator_converters.XGBoost import convert_xgboost
 
 APP = Path(__file__).resolve().parents[1]
 RUNS_DIR = APP.parent / "sydney-tmd-v2/runs"
@@ -36,7 +27,7 @@ FEATURES = [f"{sensor}#{stat}" for sensor in SENSORS
 LABELS = ["bus", "car", "train"]
 INPUT_NAME = "features"
 OUTPUTS = {"label": "label", "probabilities": "probabilities"}
-NUMERICAL = ["numpy", "pandas", "scikit-learn", "xgboost", "joblib", "scipy", "pyarrow"]
+PREPARATION_PACKAGES = ("numpy", "pandas", "pyarrow", "onnx", "onnxruntime")
 RTOL, ATOL = 1e-5, 1e-6
 
 
@@ -88,53 +79,6 @@ def validate_features(names):
     return names
 
 
-def export_pipeline(pipeline):
-    # Adapted from transport-mode-benchmark/tools/prepare.py. Explicitly include
-    # fitted imputation and indicators: skl2onnx otherwise omits add_indicator.
-    if isinstance(pipeline[-1], XGBClassifier):
-        update_registered_converter(XGBClassifier, "XGBoostXGBClassifier",
-            calculate_linear_classifier_output_shapes, convert_xgboost,
-            options={"nocl": [True, False], "zipmap": [True, False]})
-    imputer = pipeline[0]
-    kept = np.flatnonzero(np.isfinite(imputer.statistics_)).astype(np.int64)
-    indicators = imputer.indicator_.features_.astype(np.int64)
-    graph = convert_sklearn(pipeline[-1],
-        initial_types=[("prepared", FloatTensorType([None, len(kept) + len(indicators)]))],
-        options={id(pipeline[-1]): {"zipmap": False}}, target_opset={"": 17, "ai.onnx.ml": 3})
-    helper, tensor = onnx.helper, onnx.TensorProto
-    initializers = [
-        onnx.numpy_helper.from_array(kept, "detector_kept"),
-        onnx.numpy_helper.from_array(imputer.statistics_[kept].astype(np.float32), "detector_medians")]
-    nodes = [
-        helper.make_node("IsNaN", [INPUT_NAME], ["detector_missing"]),
-        helper.make_node("Gather", [INPUT_NAME, "detector_kept"], ["detector_values"], axis=1),
-        helper.make_node("Gather", ["detector_missing", "detector_kept"], ["detector_kept_missing"], axis=1),
-        helper.make_node("Where", ["detector_kept_missing", "detector_medians", "detector_values"], ["detector_imputed"])]
-    if len(indicators):
-        initializers.append(onnx.numpy_helper.from_array(indicators, "detector_indicators"))
-        nodes += [
-            helper.make_node("Gather", ["detector_missing", "detector_indicators"], ["detector_flags"], axis=1),
-            helper.make_node("Cast", ["detector_flags"], ["detector_float_flags"], to=tensor.FLOAT),
-            helper.make_node("Concat", ["detector_imputed", "detector_float_flags"], ["prepared"], axis=1)]
-    else:
-        nodes.append(helper.make_node("Identity", ["detector_imputed"], ["prepared"]))
-    existing = list(graph.graph.node)
-    del graph.graph.node[:]
-    graph.graph.node.extend([*nodes, *existing])
-    del graph.graph.input[:]
-    graph.graph.input.append(helper.make_tensor_value_info(
-        INPUT_NAME, tensor.FLOAT, [None, imputer.n_features_in_]))
-    graph.graph.initializer.extend(initializers)
-    graph.ir_version = min(graph.ir_version, 10)
-    onnx.checker.check_model(graph)
-    return graph.SerializeToString()
-
-
-def parity_inputs(frame, features):
-    values = frame[features].to_numpy(dtype=np.float32)
-    return np.concatenate([values, missing_inputs(values[0], features)])
-
-
 def missing_inputs(vector, features):
     width = len(features)
     sensor_columns = [[i for i, name in enumerate(features) if name.startswith(f"{sensor}#")]
@@ -151,17 +95,8 @@ def missing_inputs(vector, features):
 
 def assert_predictions(actual_labels, actual_probs, expected_labels, expected_probs):
     np.testing.assert_array_equal(actual_labels, expected_labels)
-    np.testing.assert_allclose(actual_probs, expected_probs, rtol=RTOL, atol=ATOL)
+    np.testing.assert_allclose(actual_probs, expected_probs, rtol=RTOL, atol=ATOL, equal_nan=False)
     return float(np.max(np.abs(actual_probs - expected_probs)))
-
-
-def verify(pipeline, model_bytes, values):
-    frame = pd.DataFrame(values, columns=pipeline.feature_names_in_)
-    labels, probabilities = pipeline.predict(frame), pipeline.predict_proba(frame)
-    actual_labels, actual_probs = session(model_bytes).run(
-        list(OUTPUTS.values()), {INPUT_NAME: values})
-    error = assert_predictions(actual_labels, actual_probs, labels, probabilities)
-    return labels, probabilities, error
 
 
 def rows(values, labels, probabilities):
@@ -200,35 +135,6 @@ def save_model(output, model, model_bytes, fixture):
     return model
 
 
-def make_pipeline(winner, seed, threads):
-    family = winner["params"]["family"]
-    params = {key: value for key, value in winner["params"].items() if key != "family"}
-    if family == "xgboost":
-        estimator = XGBClassifier(**params, objective="multi:softprob", eval_metric="mlogloss",
-            tree_method="hist", device="cpu", random_state=seed, n_jobs=threads)
-    elif family == "random_forest":
-        estimator = RandomForestClassifier(**params, random_state=seed, n_jobs=threads,
-                                           class_weight=None)
-    else:
-        raise ValueError(f"Unsupported winning model family: {family}")
-    return Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
-                     ("model", estimator)])
-
-
-def numerical_versions():
-    return {name: importlib.metadata.version(name) for name in NUMERICAL}
-
-
-def verify_environment(environment):
-    if platform.system() != "Linux" or platform.python_version() != environment["python"]:
-        raise ValueError(f"Reconstruct this run on Linux with Python {environment['python']}; use tools/Dockerfile")
-    versions = numerical_versions()
-    mismatches = [f"{name}={versions[name]} (run: {environment[name]})"
-                  for name in NUMERICAL if versions[name] != environment[name]]
-    if mismatches:
-        raise ValueError(f"Numerical versions differ: {', '.join(mismatches)}")
-
-
 def configured_numbers(config, key, minimum):
     values = config[key]
     if (not isinstance(values, list) or not values
@@ -242,7 +148,7 @@ def valid_window(value):
     return type(value) is int and 1 <= value <= MAX_WINDOW_SECONDS
 
 
-def reconstruct_v2(run, output):
+def import_v2_run(run, output):
     identity, prepared = read(run / "identity.json"), read(run / "prepared.json")
     if digest(identity) != prepared["identity"]:
         raise ValueError("Prepared run identity mismatch")
@@ -255,9 +161,6 @@ def reconstruct_v2(run, output):
     if not all(map(valid_window, windows)):
         raise ValueError("Run window length exceeds Flutter's supported duration")
     seeds = configured_numbers(config, "seeds", 0)
-    verify_environment(identity["environment"])
-    # Only prepared inputs used by reconstruction are needed; raw snapshot files
-    # are never read, since saved feature tables are the exact training inputs.
     needed = ["experiment.json", "splits.json", *(f"features-{w}.parquet" for w in windows)]
     verify_files(run, {name: prepared["files"][name] for name in needed})
     if read(run / "experiment.json") != config:
@@ -296,21 +199,20 @@ def reconstruct_v2(run, output):
             family = winner["params"]["family"]
             if family not in config["model_families"] or set(train.label) != set(range(len(LABELS))):
                 raise ValueError(f"Invalid winning family or training classes for {bundle}, {window}s")
-            pipeline = make_pipeline(winner, seed, identity["threads"])
-            pipeline.fit(train[features], train.label,
-                         model__sample_weight=compute_sample_weight("balanced", train.label))
             expected = saved[(saved["window"] == window) & (saved["result"] == str(window))]
             keys = ["session_id", "window_start_ms", "window_end_ms"]
-            aligned = test.merge(expected[keys + ["prediction", "probability_0", "probability_1", "probability_2"]],
+            probability_columns = [f"probability_{code}" for code in range(len(LABELS))]
+            aligned = test.merge(expected[keys + ["prediction", *probability_columns]],
                                  on=keys, how="left", validate="one_to_one")
             if aligned.empty or len(aligned) != len(expected) or aligned.prediction.isna().any():
                 raise ValueError("Held-out prediction alignment differs")
-            heldout_error = assert_predictions(
-                pipeline.predict(aligned[features]), pipeline.predict_proba(aligned[features]),
-                aligned.prediction.to_numpy(), aligned[["probability_0", "probability_1", "probability_2"]].to_numpy())
-            model_bytes = export_pipeline(pipeline)
-            values = parity_inputs(frame, features)
-            labels, probabilities, error = verify(pipeline, model_bytes, values)
+            path = directory / f"model-w{window}.onnx"
+            values = aligned[features].to_numpy(dtype=np.float32)
+            model_bytes, fixture, heldout_error = verify_run_model(
+                path, files.get(path.name),
+                {"feature_names": features, "labels": config["labels"], "window_seconds": window},
+                values, aligned.prediction.to_numpy(), aligned[probability_columns].to_numpy(),
+            )
             family_name = {"xgboost": "XGBoost", "random_forest": "Random forest"}[family]
             model = descriptor(f"sydney-v2-{run.name}-w{window}-s{seed}",
                                f"{family_name} · {window}s · seed {seed}", window, features)
@@ -319,11 +221,9 @@ def reconstruct_v2(run, output):
                 source_selection_sha256=sha(directory / "selection.json"),
                 training_sessions=fold["train_sessions"], training_windows=len(train), winner=winner,
                 verification="parity",
-                heldout_parity={"rows": len(aligned), "max_absolute_error": heldout_error},
-                parity={"rows": len(values), "max_absolute_error": error, "rtol": RTOL, "atol": ATOL})
-            models.append(save_model(output, model, model_bytes, small_fixture(rows(values, labels, probabilities))))
-            print(f"{model['id']}: held-out {len(aligned)} rows / error {heldout_error:.3g}; "
-                  f"ONNX {len(values)} rows / error {error:.3g}", flush=True)
+                heldout_parity={"rows": len(aligned), "max_absolute_error": heldout_error})
+            models.append(save_model(output, model, model_bytes, fixture))
+            print(f"{model['id']}: held-out {len(aligned)} rows / error {heldout_error:.3g}", flush=True)
     models.sort(key=lambda model: (model["window_seconds"], model["seed"]))
     return models, identity["environment"]
 
@@ -332,6 +232,67 @@ def check_tensor(tensor, dtype, shape):
     return (tensor.type == dtype and len(tensor.shape) == len(shape)
             and (not isinstance(tensor.shape[0], int) or tensor.shape[0] == 1)
             and tensor.shape[1:] == shape[1:])
+
+
+def load_model(model_bytes, features):
+    onnx.checker.check_model(model_bytes)
+    runtime = session(model_bytes)
+    inputs = runtime.get_inputs()
+    outputs = {tensor.name: tensor for tensor in runtime.get_outputs()}
+    if (len(inputs) != 1 or inputs[0].name != INPUT_NAME
+            or not check_tensor(inputs[0], "tensor(float)", [1, len(features)])):
+        raise ValueError(f"Expected ONNX input features as float32 [batch, {len(features)}]")
+    if (set(outputs) != set(OUTPUTS.values())
+            or not check_tensor(outputs["label"], "tensor(int64)", [1])
+            or not check_tensor(outputs["probabilities"], "tensor(float)", [1, len(LABELS)])):
+        raise ValueError("Expected ONNX outputs label as int64 [batch] and probabilities as float32 [batch, 3]")
+    return runtime
+
+
+def smoke_rows(runtime, values):
+    # Exercise the app's batch size, including models that declare a fixed batch of one.
+    labels, probabilities = [], []
+    for index, vector in enumerate(values):
+        label, probs = runtime.run(list(OUTPUTS.values()), {INPUT_NAME: vector[None, :]})
+        if (label.shape != (1,) or not 0 <= label[0] < len(LABELS)
+                or probs.shape != (1, len(LABELS)) or not np.isfinite(probs).all()
+                or not ((0 <= probs) & (probs <= 1)).all()
+                or not np.isclose(probs.sum(), 1., rtol=RTOL, atol=ATOL)):
+            raise ValueError(f"Invalid ONNX prediction for smoke probe {index + 1}")
+        labels.append(label[0])
+        probabilities.append(probs[0])
+    return rows(values, labels, probabilities)
+
+
+def verify_run_model(path, expected_sha, expected_metadata, values, labels, probabilities):
+    try:
+        if expected_sha is None:
+            raise ValueError("Missing ONNX export in complete.json. Run Sydney V2 with ONNX export and a fresh run ID.")
+        if not path.resolve().is_relative_to(path.parent.resolve()):
+            raise ValueError("ONNX export is outside its fold directory")
+        model_bytes = path.read_bytes()
+        if hashlib.sha256(model_bytes).hexdigest() != expected_sha:
+            raise ValueError("ONNX export checksum differs from complete.json")
+        features = expected_metadata["feature_names"]
+        runtime = load_model(model_bytes, features)
+        metadata = runtime.get_modelmeta().custom_metadata_map
+        for key, expected in expected_metadata.items():
+            try:
+                actual = json.loads(metadata[key])
+            except (KeyError, ValueError) as error:
+                raise ValueError(f"Missing or invalid ONNX metadata {key}") from error
+            if actual != expected:
+                raise ValueError(f"ONNX metadata {key} differs from run configuration")
+        predicted, scores = runtime.run(list(OUTPUTS.values()), {INPUT_NAME: values})
+        try:
+            error = assert_predictions(predicted, scores, labels, probabilities)
+        except AssertionError as mismatch:
+            raise ValueError(f"Held-out prediction parity failed: {mismatch}") from mismatch
+        fixture = small_fixture(rows(values, predicted, scores))
+        fixture.extend(smoke_rows(runtime, missing_inputs(values[0], features)))
+        return model_bytes, fixture, error
+    except Exception as error:
+        raise ValueError(f"{path.parent.name}/{path.name}: {error}") from error
 
 
 def import_onnx(source, output):
@@ -345,36 +306,15 @@ def import_onnx(source, output):
     except (OSError, ValueError) as error:
         raise ValueError(f"Invalid model metadata sidecar {sidecar}: {error}") from error
     model_bytes = path.read_bytes()
-    onnx.checker.check_model(model_bytes)
-    runtime = session(model_bytes)
-    inputs = runtime.get_inputs()
-    outputs = {tensor.name: tensor for tensor in runtime.get_outputs()}
-    if (len(inputs) != 1 or inputs[0].name != INPUT_NAME
-            or not check_tensor(inputs[0], "tensor(float)", [1, len(features)])):
-        raise ValueError(f"Expected ONNX input features as float32 [batch, {len(features)}]")
-    if (set(outputs) != set(OUTPUTS.values())
-            or not check_tensor(outputs["label"], "tensor(int64)", [1])
-            or not check_tensor(outputs["probabilities"], "tensor(float)", [1, len(LABELS)])):
-        raise ValueError("Expected ONNX outputs label as int64 [batch] and probabilities as float32 [batch, 3]")
-    # Match the app's batch size. ONNX files may declare a fixed batch of one.
+    runtime = load_model(model_bytes, features)
     example = dict(zip(FEATURES, [9.8, .4, 1.6, 8.9, .1, .05, .3, .01, 40., 2., 10., 35.]))
     complete = np.array([example[name] for name in features], dtype=np.float32)
     values = np.concatenate([complete[None, :], missing_inputs(complete, features)])
-    labels, probabilities = [], []
-    for index, vector in enumerate(values):
-        label, probs = runtime.run(list(OUTPUTS.values()), {INPUT_NAME: vector[None, :]})
-        if (label.shape != (1,) or not 0 <= label[0] < len(LABELS)
-                or probs.shape != (1, len(LABELS)) or not np.isfinite(probs).all()
-                or not ((0 <= probs) & (probs <= 1)).all()
-                or not np.isclose(probs.sum(), 1., rtol=RTOL, atol=ATOL)):
-            raise ValueError(f"Invalid ONNX prediction for smoke probe {index + 1}")
-        labels.append(label[0])
-        probabilities.append(probs[0])
     stem = re.sub(r"[^a-z0-9]+", "-", path.stem.lower()).strip("-")[:48] or "model"
     content_hash = hashlib.sha256(model_bytes).hexdigest()[:16]
     model = descriptor(f"onnx-{stem}-w{window}-{content_hash}", f"{path.stem} · {window}s", window, features)
     model.update(source_file=path.name, verification="smoke")
-    return save_model(output, model, model_bytes, rows(values, labels, probabilities))
+    return save_model(output, model, model_bytes, smoke_rows(runtime, values))
 
 
 @contextmanager
@@ -437,8 +377,8 @@ def prepare(sources, output):
                         raise ValueError("Run directory must be named after its Sydney V2 run ID")
                     if run.name in environments:
                         raise ValueError(f"Duplicate run ID: {run.name}")
-                    reconstructed, environments[run.name] = reconstruct_v2(run, staged)
-                    models.extend(reconstructed)
+                    imported, environments[run.name] = import_v2_run(run, staged)
+                    models.extend(imported)
             except Exception as error:
                 location = source.path if isinstance(source, ModelFile) else source
                 raise ValueError(f"{location}: {error}") from error
@@ -446,9 +386,7 @@ def prepare(sources, output):
             "maximum_window_seconds": max(model["window_seconds"] for model in models),
             "run_environments": environments,
             "export_environment": {"python": platform.python_version(),
-                **numerical_versions(),
-                **{name: importlib.metadata.version(name) for name in
-                   ["onnx", "onnxruntime", "skl2onnx", "onnxmltools"]}}})
+                **{name: importlib.metadata.version(name) for name in PREPARATION_PACKAGES}}})
         with bundle_lock(work / "publish.lock"):
             publish(staged, output)
     print(f"Complete: {output / 'manifest.json'}", flush=True)

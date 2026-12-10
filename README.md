@@ -27,19 +27,21 @@ integration test. The generated manifest, models and fixtures are ignored by
 Git. Each successful preparation replaces the previous bundle and removes stale
 generated models and fixtures.
 
-### Reconstruct models from Sydney V2 runs
+### Bundle models from Sydney V2 runs
 
 Supply one or more completed `session_train_test_split` runs using the feature
-and label contract above. Preparation exports each saved window and seed winner
-from XGBoost or random forest. It refits with the saved training sessions,
-median imputation, missing indicators and balanced class weights. The exporter
-checks source hashes, saved held-out predictions, and ONNX/Python parity
-including individual missing features, missing sensors, and all-missing input.
-Preparation reads the run's training order from `feature_names` in its saved
-configuration. Labels must match exactly and probabilities must agree within
-`rtol=1e-5, atol=1e-6`. You need the saved run
-metadata, feature tables and evaluation artifacts. The checked-out training
-source and raw recordings alone do not contain these artifacts.
+contract above and labels `bus: 0`, `car: 1`, `train: 2`. The Sydney V2
+configuration `examples/quick-session-split/experiment.json` is compatible.
+Use a fresh run ID if your experiment predates Sydney's ONNX export.
+
+Preparation copies the ONNX exports for each window and seed from the run's
+`outer/` directories. It verifies the checksums, feature order, class mapping,
+and window length, then checks ONNX Runtime output against the saved held-out
+predictions. Labels must match exactly and probabilities must agree within
+`rtol=1e-5, atol=1e-6`. It also generates fixtures for missing features,
+missing sensors, and all-missing inputs. Keep the run metadata, feature tables,
+and evaluation artifacts together. Preparation can run in its own Python
+environment.
 
 Run this example in PowerShell from `tmd-flutter`. Use your run ID and adjust
 the runs directory when the artifacts are stored elsewhere.
@@ -48,7 +50,7 @@ the runs directory when the artifacts are stored elsewhere.
 $appDirectory = (Get-Location).Path
 $reposDirectory = Split-Path -Parent $appDirectory
 $runsDirectory = Join-Path $reposDirectory 'sydney-tmd-v2/runs'
-$runId = '20261104T005620Z-3b08cd99'
+$runId = '<completed-sydney-v2-run-id>'
 $bundleOutput = Join-Path $appDirectory 'assets/sydney'
 
 docker build -f tools/Dockerfile -t tmd-detector-export .
@@ -58,22 +60,13 @@ docker run --rm `
     --mount "type=bind,source=$runsDirectory,target=/runs,readonly" `
     --mount "type=bind,source=$bundleOutput,target=/output" `
     tmd-detector-export --runs-dir /runs --run-id $runId --output /output
-if ($LASTEXITCODE -ne 0) { throw 'Model export failed.' }
+if ($LASTEXITCODE -ne 0) { throw 'Model preparation failed.' }
 flutter pub get
 flutter run
 ```
 
 Pass another `--run-id ID` for each additional run in the same directory.
-`--v2-run PATH` also accepts a direct path to a directory named after its run
-ID. The default Docker image uses Linux, Python 3.12.16, and the numerical
-dependencies recorded by the example run. For another environment, copy
-`tools/requirements.txt` to
-`tools/requirements.local.txt`, set the numerical pins from
-`identity.json`'s `environment`, and build with
-`--build-arg BASE_IMAGE=python:<recorded-version>-slim` and
-`--build-arg REQUIREMENTS_FILE=tools/requirements.local.txt`.
-Each run in a reconstruction command must match that image. You can export runs
-in their matching environments and import their ONNX files into one bundle.
+`--v2-run PATH` also accepts a direct path to a directory named after its run ID.
 
 ### Bundle a standalone ONNX file
 
@@ -115,7 +108,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Model export failed.' }
 Repeat `--model PATH WINDOW_SECONDS` to bundle additional files. For a mixed
 bundle, mount both input directories and put the model and run flags in the
 order you want the sources to appear. The manifest records hashes and provenance
-for each entry, including held-out parity evidence for reconstructed runs and
+for each entry, including held-out parity evidence for Sydney V2 runs and
 smoke-test fixtures for standalone models.
 
 ## Detection and warm-up
@@ -197,7 +190,7 @@ wrapper and checks its generated fixtures, including missing features. It requir
 a connected Android device/emulator; desktop unit tests do not exercise native
 sensor acquisition or activity recognition.
 
-Python conversion and bundle tests use synthetic runs and standalone models.
+Python preparation tests use synthetic runs and standalone models.
 For these checks and NumPy reference-fixture generation:
 
 ```powershell
@@ -215,6 +208,3 @@ switches, load/prediction failures, stop/restart, native resource cleanup, picke
 selection, early-result history and narrow screens. Mode tests cover immediate
 ONNX startup, activity-permission bypass, ignored activity events, switching
 modes between runs, and cleanup of pending startup/inference on Stop.
-
-The original Sydney V2 reconstruction matched **7,720 saved held-out
-predictions and probability vectors exactly**.

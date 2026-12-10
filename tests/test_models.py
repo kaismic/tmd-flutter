@@ -1,14 +1,10 @@
+import json
 import sys
 from pathlib import Path
 import numpy as np
 import onnx
 import pandas as pd
 import pytest
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline
-from sklearn.utils.class_weight import compute_sample_weight
-from xgboost import XGBClassifier
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP / "tools"))
@@ -17,26 +13,7 @@ from feature_fixtures import cases
 
 LEGACY_FEATURES = [name for name in prep.FEATURES if name != "magnetometer#mean"]
 THREE_FEATURES = ["gyroscope#range", "magnetometer#mean", "accelerometer#minimum"]
-
-
-def test_export_preserves_missing_indicators_and_dropped_columns():
-    rng = np.random.default_rng(42)
-    features = prep.FEATURES[::-1]
-    values = rng.normal(size=(90, len(features))).astype(np.float32)
-    values[::3, 1] = np.nan
-    values[:, 2] = np.nan
-    labels = np.arange(90) % 3
-    frame = pd.DataFrame(values, columns=features)
-    pipeline = Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
-                         ("model", XGBClassifier(n_estimators=5, max_depth=2,
-                             objective="multi:softprob", n_jobs=1, random_state=42))])
-    pipeline.fit(frame, labels)
-    inputs = prep.parity_inputs(frame, features)
-    model = prep.export_pipeline(pipeline)
-    assert prep.session(model).get_inputs()[0].shape[1] == 12
-    actual_labels, _, error = prep.verify(pipeline, model, inputs)
-    assert len(actual_labels) == 106
-    assert error < 1e-6
+RUN_PROBABILITIES = np.array([.1, .8, .1], dtype=np.float32)
 
 
 def test_parity_gate_rejects_labels_and_probabilities():
@@ -76,6 +53,28 @@ def assert_bundle_fixtures(output, manifest):
             prep.assert_predictions(labels, probabilities, [row["label"]], [row["probabilities"]])
 
 
+def make_run_onnx(path, features, labels, window):
+    helper, tensor = onnx.helper, onnx.TensorProto
+    graph = helper.make_graph([
+        helper.make_node("Shape", ["features"], ["input_shape"], start=0, end=1),
+        helper.make_node("Concat", ["input_shape", "class_count"], ["output_shape"], axis=0),
+        helper.make_node("Expand", ["predicted_class", "input_shape"], ["label"]),
+        helper.make_node("Expand", ["scores", "output_shape"], ["probabilities"]),
+    ], "Sydney fixture",
+        [helper.make_tensor_value_info("features", tensor.FLOAT, [None, len(features)])],
+        [helper.make_tensor_value_info("label", tensor.INT64, [None]),
+         helper.make_tensor_value_info("probabilities", tensor.FLOAT, [None, len(labels)])],
+        [helper.make_tensor("class_count", tensor.INT64, [1], [len(labels)]),
+         helper.make_tensor("predicted_class", tensor.INT64, [1], [1]),
+         helper.make_tensor("scores", tensor.FLOAT, [1, len(labels)], RUN_PROBABILITIES)],
+    )
+    model = helper.make_model(graph, ir_version=10, opset_imports=[helper.make_opsetid("", 17)])
+    helper.set_model_props(model, {"feature_names": json.dumps(features), "labels": json.dumps(labels),
+                                   "window_seconds": str(window)})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    onnx.save(model, path)
+
+
 def make_run(directory, windows, seeds, features=LEGACY_FEATURES):
     config = {
         "windows_seconds": windows, "seeds": seeds, "feature_names": features,
@@ -83,7 +82,7 @@ def make_run(directory, windows, seeds, features=LEGACY_FEATURES):
         "evaluation_strategy": "session_train_test_split",
     }
     identity = {"configuration": config, "threads": 1,
-                "environment": {"python": prep.platform.python_version(), **prep.numerical_versions()}}
+                "environment": {"python": "training-only", "numpy": "0.0"}}
     prep.write(directory / "identity.json", identity)
     prep.write(directory / "experiment.json", config)
     outer, bundles = [], []
@@ -99,37 +98,26 @@ def make_run(directory, windows, seeds, features=LEGACY_FEATURES):
             directory / f"features-{window}.parquet")
     for index, seed in enumerate(seeds):
         train_sessions, test_sessions = ["a", "b", "c"], ["d"]
-        train = frame[frame.session_id.isin(train_sessions)]
         test = frame[frame.session_id.isin(test_sessions)]
         outer.append({"id": "session-split", "seed": seed, "train_sessions": train_sessions,
                       "test_sessions": test_sessions})
         bundle = f"outer/fold-{index:03d}-seed-{seed}"
         bundles.append(bundle)
         fold = directory / bundle
-        winners, predictions = {}, []
+        winners, predictions, model_names = {}, [], []
         for window in windows:
-            params = {"n_estimators": 5, "max_depth": 2}
-            if window == min(windows):
-                family = "random_forest"
-                classifier = RandomForestClassifier(**params, n_jobs=1, random_state=seed)
-            else:
-                family = "xgboost"
-                classifier = XGBClassifier(**params, n_jobs=1, random_state=seed,
-                    objective="multi:softprob", eval_metric="mlogloss", tree_method="hist", device="cpu")
-            pipeline = Pipeline([("imputer", SimpleImputer(strategy="median", add_indicator=True)),
-                                 ("model", classifier)])
-            pipeline.fit(train[features], train.label,
-                         model__sample_weight=compute_sample_weight("balanced", train.label))
-            winners[str(window)] = {"params": {"family": family, **params}}
-            probs = pipeline.predict_proba(test[features])
+            family = "random_forest" if window == min(windows) else "xgboost"
+            winners[str(window)] = {"params": {"family": family, "n_estimators": 5, "max_depth": 2}}
+            model_name = f"model-w{window}.onnx"
+            make_run_onnx(fold / model_name, features, config["labels"], window)
+            model_names.append(model_name)
             predictions.append(test[["session_id", "window_start_ms"]].assign(
                 window_end_ms=test.window_start_ms + window * 1000, window=window, result=str(window),
-                prediction=pipeline.predict(test[features]),
-                **{f"probability_{i}": probs[:, i] for i in range(3)}))
+                prediction=1, **{f"probability_{i}": prob for i, prob in enumerate(RUN_PROBABILITIES)}))
         prep.write(fold / "selection.json", {"seed": seed, "fold": "session-split", "winners": winners})
         pd.concat(predictions).to_parquet(fold / "predictions.parquet")
         prep.write(fold / "complete.json", {"files": {
-            name: prep.sha(fold / name) for name in ("selection.json", "predictions.parquet")}})
+            name: prep.sha(fold / name) for name in ("selection.json", "predictions.parquet", *model_names)}})
     prep.write(directory / "splits.json", {"outer": outer})
     prep.write(directory / "prepared.json", {"identity": prep.digest(identity), "files": {
         name: prep.sha(directory / name) for name in
@@ -179,8 +167,7 @@ def test_ordered_run_and_file_sources(tmp_path):
             prep.parse_args(args)
 
 
-def test_reconstruct_runs_and_publish_mixed_and_smaller_bundles(monkeypatch, tmp_path):
-    monkeypatch.setattr(prep.platform, "system", lambda: "Linux")
+def test_import_runs_and_publish_mixed_and_smaller_bundles(tmp_path):
     first = make_run(tmp_path / "20261201T000000Z-12345678", [90, 30], [13, 3])
     second = make_run(tmp_path / "20261202T000000Z-abcd1234", [30], [3], THREE_FEATURES)
     full_features = prep.FEATURES[::-1]
@@ -194,6 +181,11 @@ def test_reconstruct_runs_and_publish_mixed_and_smaller_bundles(monkeypatch, tmp
     assert {model["family"] for model in manifest["models"]} == {"random_forest", "xgboost"}
     assert all(model["heldout_parity"]["rows"] == 18 and model["training_sessions"]
                for model in manifest["models"])
+    assert manifest["run_environments"][first.name] == prep.read(first / "identity.json")["environment"]
+    for model in manifest["models"]:
+        [fold] = (first / "outer").glob(f"fold-*-seed-{model['seed']}")
+        source = fold / f"model-w{model['window_seconds']}.onnx"
+        assert (output / model["asset"]).read_bytes() == source.read_bytes()
     assert_bundle_fixtures(output, manifest)
 
     prep.prepare([first, second], output)
@@ -227,6 +219,53 @@ def test_reconstruct_runs_and_publish_mixed_and_smaller_bundles(monkeypatch, tmp
     assert_bundle_fixtures(output, manifest)
 
 
+@pytest.mark.parametrize(("problem", "message"), [
+    ("legacy", "Missing ONNX export.*fresh run ID"),
+    ("missing", "No such file"),
+    ("checksum", "ONNX export checksum differs"),
+    ("feature_names", "ONNX metadata feature_names differs"),
+    ("labels", "ONNX metadata labels differs"),
+    ("window_seconds", "ONNX metadata window_seconds differs"),
+    ("prediction", "Held-out prediction parity failed"),
+    ("probability_0", "Held-out prediction parity failed"),
+])
+def test_invalid_run_model_keeps_previous_bundle(tmp_path, problem, message):
+    run = make_run(tmp_path / "20261201T000000Z-12345678", [30, 60], [3], THREE_FEATURES)
+    output = tmp_path / "assets"
+    prep.prepare([run], output)
+    before = {path: path.read_bytes() for path in output.rglob("*") if path.is_file()}
+
+    fold = run / "outer/fold-000-seed-3"
+    model_path = fold / "model-w60.onnx"
+    marker_path = fold / "complete.json"
+    marker = prep.read(marker_path)
+    metadata_changes = {"feature_names": THREE_FEATURES[::-1],
+                        "labels": {"bus": 1, "car": 0, "train": 2}, "window_seconds": 30}
+    if problem == "legacy":
+        del marker["files"][model_path.name]
+        model_path.unlink()
+    elif problem == "missing":
+        model_path.unlink()
+    elif problem == "checksum":
+        model_path.write_bytes(b"changed")
+    elif problem in metadata_changes:
+        model = onnx.load(model_path)
+        next(prop for prop in model.metadata_props if prop.key == problem).value = json.dumps(metadata_changes[problem])
+        onnx.save(model, model_path)
+        marker["files"][model_path.name] = prep.sha(model_path)
+    else:
+        predictions_path = fold / "predictions.parquet"
+        predictions = pd.read_parquet(predictions_path)
+        predictions.loc[predictions.window == 60, problem] = 0
+        predictions.to_parquet(predictions_path)
+        marker["files"][predictions_path.name] = prep.sha(predictions_path)
+    prep.write(marker_path, marker)
+
+    with pytest.raises(ValueError, match=rf"{run.name}.*model-w60\.onnx.*{message}"):
+        prep.prepare([run], output)
+    assert {path: path.read_bytes() for path in output.rglob("*") if path.is_file()} == before
+
+
 @pytest.mark.parametrize(("options", "message"), [
     ({"input_name": "data"}, "input features"),
     ({"width": 10}, "input features"),
@@ -257,8 +296,7 @@ def test_requires_sidecar_with_supported_features_for_all_sensors(tmp_path, feat
         prep.prepare([prep.ModelFile(model, 20)], tmp_path / "assets")
 
 
-def test_run_errors_include_source_and_reason(monkeypatch, tmp_path):
-    monkeypatch.setattr(prep.platform, "system", lambda: "Linux")
+def test_run_errors_include_source_and_reason(tmp_path):
     run = tmp_path / "20261201T000000Z-12345678"
     output = tmp_path / "assets"
     with pytest.raises(ValueError, match=f"{run.name}.*identity.json"):
@@ -271,13 +309,6 @@ def test_run_errors_include_source_and_reason(monkeypatch, tmp_path):
 
     identity = prep.read(run / "identity.json")
     prepared = prep.read(run / "prepared.json")
-    identity["environment"]["numpy"] = "0.0"
-    prepared["identity"] = prep.digest(identity)
-    prep.write(run / "identity.json", identity)
-    prep.write(run / "prepared.json", prepared)
-    with pytest.raises(ValueError, match=f"{run.name}.*Numerical versions differ"):
-        prep.prepare([run], output)
-
     identity["configuration"]["labels"] = {"bus": 2, "car": 1, "train": 0}
     prepared["identity"] = prep.digest(identity)
     prep.write(run / "identity.json", identity)
