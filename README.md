@@ -47,20 +47,22 @@ Run this example in PowerShell from `tmd-flutter`. Use your run ID and adjust
 the runs directory when the artifacts are stored elsewhere.
 
 ```powershell
+$runId = '<completed-sydney-v2-run-id>'
 $appDirectory = (Get-Location).Path
 $reposDirectory = Split-Path -Parent $appDirectory
 $runsDirectory = Join-Path $reposDirectory 'sydney-tmd-v2/runs'
-$runId = '<completed-sydney-v2-run-id>'
 $bundleOutput = Join-Path $appDirectory 'assets/sydney'
 
 docker build -f tools/Dockerfile -t tmd-detector-export .
 if ($LASTEXITCODE -ne 0) { throw 'Exporter image build failed.' }
 New-Item -ItemType Directory -Force -Path $bundleOutput | Out-Null
+
 docker run --rm `
     --mount "type=bind,source=$runsDirectory,target=/runs,readonly" `
     --mount "type=bind,source=$bundleOutput,target=/output" `
     tmd-detector-export --runs-dir /runs --run-id $runId --output /output
 if ($LASTEXITCODE -ne 0) { throw 'Model preparation failed.' }
+
 flutter pub get
 flutter run
 ```
